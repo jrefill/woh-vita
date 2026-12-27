@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Butterscotch patcher: World of Horror 0.9.84 or 1.2 for PS Vita or Android, from owned inputs.
+"""Butterscotch patcher: World of Horror 0.9.84 or 1.2.3.X for PS Vita or Android, from owned inputs.
 
 --mode vpk       one VPK with everything inside (default)
 --mode vpk-data  a small VPK plus a data folder to copy to ux0:data/
 --mode data      only that data folder, for the small VPK that VitaDB has
 --mode apk       signed Android app
 
-The game version is recognised from data.win. The two versions install as separate
-apps with separate saves. 1.2 also needs the Mac program that comes with the game
+The game version is recognised by itself. 0.9.84 and 1.2.3.X install as separate
+apps with separate saves. 1.2.3.X also needs the Mac program that comes with the game
 (wohgame.app), because the Windows one has no code that can be converted. It is
 found by itself in the game folder or ZIP.
 """
@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import argparse
 import multiprocessing
+import re
 import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -32,7 +34,34 @@ from woh_butterscotch_build import VERSIONS, Version, build_data, resource, tran
 
 
 MAC_PROGRAM = "wohgame"
-MAC_SHA256 = "81278D02DB737CBAF9C1A60908585BDA3DB664228E48DBC8FE1E5FB60647A4D3"
+WINDOWS_PROGRAM = "worldofhorror.exe"
+RELEASE = re.compile(rb"DESCENT\r\n\t([0-9][0-9.]*[a-z]?)\0")  # the version text of the title screen
+SUPPORTED = re.compile(r"1\.2\.3\.\d+")
+TESTED = ("1.2.3.1", "1.2.3.2", "1.2.3.4")
+
+
+def is_compiled_game(data_file: Path) -> bool:
+    """A World of Horror data.win without GameMaker bytecode, which 1.2 and some older versions are."""
+    chunks = {}
+    with data_file.open("rb") as stream:
+        if stream.read(4) != b"FORM":
+            return False
+        stream.seek(8)
+        while len(header := stream.read(8)) == 8:
+            name, size = struct.unpack("<4sI", header)
+            chunks[name] = stream.tell()
+            stream.seek(size, 1)
+        if b"GEN8" not in chunks or b"CODE" in chunks:
+            return False
+        stream.seek(chunks[b"GEN8"] + 4)
+        stream.seek(struct.unpack("<I", stream.read(4))[0])
+        return stream.read(8) == b"wohgame\0"
+
+
+def release_of(program: Path) -> str | None:
+    """The version in a Mac or Windows program of the game, such as 1.2.3.4. data.win does not have it."""
+    found = {match.decode() for match in RELEASE.findall(program.read_bytes())}
+    return found.pop() if len(found) == 1 else None
 
 
 def recognise(data_file: Path) -> Version:
@@ -40,22 +69,32 @@ def recognise(data_file: Path) -> Version:
     for version in VERSIONS.values():
         if version.data_sha256 == found:
             return version
+    if is_compiled_game(data_file):  # find_mac_program checks that it is 1.2.3.X
+        return VERSIONS["1.2"]
     raise ValueError(
-        f"this data.win is not a supported version. Supported: World of Horror {' and '.join(VERSIONS)} "
+        f"this data.win is not a supported version. Supported: World of Horror 0.9.84 and 1.2.3.X "
         f"for Windows (SHA-256 {found})"
     )
 
 
-def find_mac_program(game: Path) -> Path:
-    """The Mac program of 1.2, anywhere in the game folder or the extracted ZIP."""
-    found = sorted(path for path in game.rglob(MAC_PROGRAM) if path.is_file())
-    for program in found:
-        if digest(program) == MAC_SHA256:
-            return program.resolve()
+def find_mac_program(game: Path, data_file: Path) -> tuple[Path, str]:
+    """The Mac program of 1.2.3.X, anywhere in the game folder or the extracted ZIP, and its version."""
+    windows = data_file.with_name(WINDOWS_PROGRAM)
+    expected = (release_of(windows) or "unknown") if windows.is_file() else None
+    found = {path: release_of(path) for path in sorted(game.rglob(MAC_PROGRAM)) if path.is_file()}
+    usable = {path: release for path, release in found.items() if release and SUPPORTED.fullmatch(release)}
+    for program, release in usable.items():
+        if expected in (None, release):
+            return program.resolve(), release
+    if usable:  # their object numbers can differ, so the code of one does not fit the data of the other
+        program, release = next(iter(usable.items()))
+        raise ValueError(f"the Mac program {program} is version {release}, but {WINDOWS_PROGRAM} beside data.win is "
+                         f"{expected}. Use files of the same version")
     if found:
-        raise ValueError(f"the Mac program {found[0]} is not the one of World of Horror 1.2")
+        program, release = next(iter(found.items()))
+        raise ValueError(f"the Mac program {program} is version {release or 'unknown'}. Supported: 1.2.3.X")
     raise ValueError(
-        "World of Horror 1.2 also needs the Mac program that comes with the game, but there is no "
+        "World of Horror 1.2.3.X also needs the Mac program that comes with the game, but there is no "
         f"wohgame.app in {game}. Put it beside data.win, or select a ZIP or folder that has both"
     )
 
@@ -115,11 +154,15 @@ def build(woh_input: Path, output: Path | None, mode: str = "vpk", keep_work: bo
         version = recognise(data_file)
         require_game_files(data_file.parent, ("audiogroup1.dat", "options.ini", *version.folders))
         extracted = work / "world-of-horror"
-        mac = find_mac_program(extracted if extracted.exists() else data_file.parent) if version.name == "1.2" else None
+        mac, release = None, version.name
+        if version.name == "1.2":
+            mac, release = find_mac_program(extracted if extracted.exists() else data_file.parent, data_file)
         ending = {"vpk": ".vpk", "vpk-data": "-small.vpk", "data": "-data", "apk": "-Android.apk"}[mode]
-        output = (output or parent / f"WorldOfHorror-{version.name}-Butterscotch{ending}").resolve()
+        output = (output or parent / f"WorldOfHorror-{release}-Butterscotch{ending}").resolve()
         app = resource(f"apps/WOH-{version.name}-Android.apk" if mode == "apk" else f"apps/{version.vpk}")
-        print(f"Inputs verified: World of Horror {version.name}", flush=True)
+        print(f"Inputs verified: World of Horror {release}", flush=True)
+        if mac and release not in TESTED:
+            print(f"NOTE: {release} has not been tested. Tested: {', '.join(TESTED)}", flush=True)
         if saves is not None:  # first, so that a missing save is known before the long work
             output_saves(saves, version.name, "android" if mode == "apk" else "vita", output)
 
@@ -157,7 +200,7 @@ def build(woh_input: Path, output: Path | None, mode: str = "vpk", keep_work: bo
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--woh", type=Path, required=True, help="0.9.84 or 1.2 folder, data.win, or ZIP")
+    parser.add_argument("--woh", type=Path, required=True, help="0.9.84 or 1.2.3.X folder, data.win, or ZIP")
     parser.add_argument("--mode", choices=("vpk", "vpk-data", "data", "apk"), default="vpk")
     parser.add_argument("--output", type=Path, help="output .vpk or .apk, or a folder for data; vpk-data writes its data folder beside the VPK")
     add_saves_argument(parser)

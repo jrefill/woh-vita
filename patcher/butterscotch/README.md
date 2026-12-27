@@ -6,7 +6,7 @@ engine, from files you supply. It does not contain or download the game.
 | Version | You need | Installs as | Saves (and data) |
 | --- | --- | --- | --- |
 | 0.9.84 | the game | `WOHBS0984` | `ux0:data/wohbs` |
-| 1.2 | the game, with its `wohgame.app` | `WOHBS1200` | `ux0:data/wohbs12` |
+| 1.2.3.X | the game, with its `wohgame.app` | `WOHBS1200` | `ux0:data/wohbs12` |
 
 Both can be installed at the same time, also beside the YoYo version. Each has
 its own saves.
@@ -19,7 +19,7 @@ its own saves.
 4. Choose the build type.
 5. Choose where to save it and click the build button.
 
-Version 1.2 also needs the Mac program that comes with the game, because the
+Version 1.2.3.X also needs the Mac program that comes with the game, because the
 Windows one is compiled to machine code. The patcher finds it by itself: keep
 `wohgame.app` in the same folder (or ZIP) as `data.win`. It then translates the
 game's code on your PC, which takes a minute or more.
@@ -98,11 +98,15 @@ WOH-Butterscotch-Patcher-CLI.exe --mode data     --woh "C:\Games\World of Horror
 WOH-Butterscotch-Patcher-CLI.exe --mode apk      --woh "C:\Games\World of Horror" --output WorldOfHorror.apk
 ```
 
-## Supported files (SHA-256)
+## Supported versions
 
-- 0.9.84 `data.win`: `9619E8025C1AE764B2E1B0255883648C2F88020FF4A77007BD856744A4AEBDA3`
-- 1.2 `data.win`: `81CE1A3A79602CF9EAD22E788470E72733B4CCC40F47F32B20F809FC15C64470`
-- 1.2 Mac program `wohgame`: `81278D02DB737CBAF9C1A60908585BDA3DB664228E48DBC8FE1E5FB60647A4D3`
+- 0.9.84, only with this `data.win` (SHA-256):
+  `9619E8025C1AE764B2E1B0255883648C2F88020FF4A77007BD856744A4AEBDA3`
+- 1.2.3.X. Tested: 1.2.3.1, 1.2.3.2 and 1.2.3.4. Others are accepted too: the patcher
+  stops with an error if their code does not fit. `data.win`, `wohgame.app` and
+  `worldofhorror.exe` must be from the same version.
+
+After a game update, build again and install over the old one. The saves stay.
 
 ## State
 

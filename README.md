@@ -1,6 +1,6 @@
 # WORLD OF HORROR for PS Vita
 
-Unofficial port of [WORLD OF HORROR](https://store.steampowered.com/app/913740/WORLD_OF_HORROR/) (PC version 1.2 or 0.9.84), running on [Butterscotch](https://github.com/ButterscotchRunner/Butterscotch). Both can also be built for Android.
+Unofficial port of [WORLD OF HORROR](https://store.steampowered.com/app/913740/WORLD_OF_HORROR/) (PC version 1.2.3.X or 0.9.84), running on [Butterscotch](https://github.com/ButterscotchRunner/Butterscotch). Both can also be built for Android.
 
 The game's code and data are not included. **You need your own PC copy.**
 

@@ -2,10 +2,21 @@
 
 Line patches are only used inside large functions; whole functions are replaced as GML in vita12.csx.
 """
-import os, pickle, shutil
+import hashlib, os, pickle, shutil
 Y = os.environ.get('WOH_YYC') or 'build/yyc'; O = Y + '/all12v'; shutil.rmtree(O, ignore_errors=True); os.makedirs(O)
 P = pickle.load(open(Y + '/asm12.pkl', 'rb')); P = {n: (list(v[0]), list(v[1])) for n, v in P.items()}
 NEW = ['vita_options_menu', 'vita_options_run', 'vita_options_save', 'vita_dpad_pressed', 'vita_in_setup']
+
+# These are replaced whole: the first four by C code in the engine, the others in vita12.csx. If a new game version changes one,
+# the port still does what the known version did. Hashes of the translated code in 1.2.3.1 and, where different, 1.2.3.2 and 1.2.3.4.
+REPLACED = {
+    'gml_Script_draw_wavy': 'c1c7bb9e6b46', 'gml_Script_draw_sprite_tiled_area': 'ff783a63959a',
+    'gml_Script_string_wordwrap_width': 'f77f2b07d862', 'gml_Script_scrCsv_to_grid_new': '1f207c5c006e',
+    'gml_Script_screen_check': 'c6aa72fd9436 4300432f5be1 27453246dce1', 'gml_Script_options_volume': '1c727fd42b36',
+    'gml_Script_options_sfxvolume': '3a0faced2f2a', 'gml_Object_o_cursor_Alarm_1': '83e9aac51677',
+    'gml_Object_o_cursor_Step_1': 'f87a3ebb3537', 'gml_Object_o_cursor_Draw_75': 'a7d68702ccc7'}
+for n, known in REPLACED.items():
+    if hashlib.sha256('\n'.join(P[n][0]).encode()).hexdigest()[:12] not in known.split(): print('NOTE: this game version changed %s, but the port uses its own version of it' % n, flush=True)
 
 def patch(name, old, new, count=1):
     """Replace the only place where the lines "old" stand."""

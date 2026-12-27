@@ -1,3 +1,4 @@
+import struct
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,17 @@ import patcher_common
 import woh_butterscotch_patcher as patcher
 
 
+def write_data(path, name, *chunks):
+    """A data.win with only a game name (after the 8 bytes of GEN8) and empty chunks."""
+    gen8 = struct.pack("<II", 17, 8 + 8 + 8) + name + b"\0"
+    body = b"GEN8" + struct.pack("<I", len(gen8)) + gen8 + b"".join(chunk + bytes(4) for chunk in chunks)
+    path.write_bytes(b"FORM" + struct.pack("<I", len(body)) + body)
+
+
+def program_text(release):
+    return b"program\0DESCENT\r\n\t" + release + b"\0" + release + b"\0"
+
+
 class InputTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -25,32 +37,45 @@ class InputTests(unittest.TestCase):
     def test_unknown_game_version_names_the_supported_ones(self):
         data = self.root / "data.win"
         data.write_bytes(b"other version")
-        with self.assertRaisesRegex(ValueError, "0.9.84 and 1.2"):
+        with self.assertRaisesRegex(ValueError, "0.9.84 and 1.2.3.X"):
             patcher.recognise(data)
 
     def test_version_is_recognised_from_the_data_file(self):
         data = self.root / "data.win"
         data.write_bytes(b"")
-        with mock.patch.object(patcher, "digest", return_value=patcher.VERSIONS["1.2"].data_sha256):
-            self.assertEqual(patcher.recognise(data).data_dir, "wohbs12")
+        with mock.patch.object(patcher, "digest", return_value=patcher.VERSIONS["0.9.84"].data_sha256):
+            self.assertEqual(patcher.recognise(data).data_dir, "wohbs")
+        write_data(data, b"wohgame")
+        self.assertEqual(patcher.recognise(data).data_dir, "wohbs12")
+        for name, chunks in ((b"other", ()), (b"wohgame", (b"CODE",))):
+            write_data(data, name, *chunks)
+            with self.assertRaises(ValueError):
+                patcher.recognise(data)
 
     def test_mac_program_is_found_anywhere_in_the_game_folder(self):
         for place in ("wohgame.app/Contents/MacOS", "mac/wohgame.app/Contents/MacOS"):
             game = self.root / place.partition("/")[0] / "game"
             program = game / place / "wohgame"
             program.parent.mkdir(parents=True)
-            program.write_bytes(b"mac program")
-            with mock.patch.object(patcher, "MAC_SHA256", patcher_common.digest(program)):
-                self.assertEqual(patcher.find_mac_program(game), program.resolve())
+            for release in ("1.2.3.1", "1.2.3.4", "1.2.3.10"):
+                program.write_bytes(program_text(release.encode()))
+                self.assertEqual(patcher.find_mac_program(game, game / "data.win"), (program.resolve(), release))
 
     def test_mac_program_of_another_version_is_refused(self):
-        (self.root / "wohgame").write_bytes(b"1.01")
-        with self.assertRaisesRegex(ValueError, "not the one of World of Horror 1.2"):
-            patcher.find_mac_program(self.root)
+        for content, name in ((b"1.01", "unknown"), (program_text(b"1.2.2.9"), "1.2.2.9"), (program_text(b"1.2.4.1"), "1.2.4.1")):
+            (self.root / "wohgame").write_bytes(content)
+            with self.assertRaisesRegex(ValueError, f"is version {name}. Supported: 1.2.3.X"):
+                patcher.find_mac_program(self.root, self.root / "data.win")
+
+    def test_programs_of_two_versions_are_refused(self):
+        (self.root / "wohgame").write_bytes(program_text(b"1.2.3.1"))
+        (self.root / "worldofhorror.exe").write_bytes(program_text(b"1.2.3.4"))
+        with self.assertRaisesRegex(ValueError, "same version"):
+            patcher.find_mac_program(self.root, self.root / "data.win")
 
     def test_missing_mac_program_is_explained(self):
         with self.assertRaisesRegex(ValueError, "also needs the Mac program"):
-            patcher.find_mac_program(self.root)
+            patcher.find_mac_program(self.root, self.root / "data.win")
 
     def test_whole_vpk_has_the_app_and_the_game_but_no_save_folder(self):
         app, data, output = self.root / "app.vpk", self.root / "data", self.root / "out.vpk"

@@ -3,14 +3,14 @@ namespace WohPatcherGui
     internal static class Flavor
     {
         public const string Title = "WORLD OF HORROR Butterscotch Patcher";
-        public const string Subtitle = "0.9.84 OR 1.2   /   PS VITA OR ANDROID   /   BUTTERSCOTCH ENGINE";
+        public const string Subtitle = "0.9.84 OR 1.2.3.X   /   PS VITA OR ANDROID   /   BUTTERSCOTCH ENGINE";
         public const string Cli = "WOH-Butterscotch-Patcher-CLI.exe";
-        public const string GameName = "World of Horror 0.9.84 or 1.2";
-        public const string GameHeading = "WORLD OF HORROR 0.9.84 / 1.2";
+        public const string GameName = "World of Horror 0.9.84 or 1.2.3.X";
+        public const string GameHeading = "WORLD OF HORROR 0.9.84 / 1.2.3.X";
         // No second input: the Mac program that 1.2 needs is found in the game's folder or ZIP.
         public static readonly bool HasSecond = false;
         public const string SecondHeading = "", SecondHint = "", SecondTitle = "", SecondFilter = "", SecondOption = "";
-        public const string Ready = "Ready. The version is recognised from data.win. For 1.2, keep wohgame.app in the "
+        public const string Ready = "Ready. The version is recognised by itself. For 1.2.3.X, keep wohgame.app in the "
             + "game's folder: its code is translated on this PC.";
 
         public static readonly Mode[] Modes =

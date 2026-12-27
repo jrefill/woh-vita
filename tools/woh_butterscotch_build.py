@@ -28,7 +28,7 @@ from woh_vita_build import convert_audio
 @dataclass(frozen=True)
 class Version:
     name: str
-    data_sha256: str
+    data_sha256: str | None  # None: any 1.2.3.X, see woh_butterscotch_patcher.py
     title_id: str
     data_dir: str  # folder below ux0:data/, fixed in the app
     vpk: str
@@ -38,7 +38,7 @@ class Version:
 VERSIONS = {
     "0.9.84": Version("0.9.84", WOH_0984_SHA256, "WOHBS0984", "wohbs", "WOH-Butterscotch.vpk",
                       ("language", "mystery", "extra content")),
-    "1.2": Version("1.2", "81CE1A3A79602CF9EAD22E788470E72733B4CCC40F47F32B20F809FC15C64470", "WOHBS1200", "wohbs12",
+    "1.2": Version("1.2", None, "WOHBS1200", "wohbs12",
                    "WOH-Butterscotch-1.2.vpk", ("language", "extra content")),
 }
 SCRIPTS = {name: REPO / "tools" / name for name in (
@@ -123,7 +123,10 @@ def build_data(version: Version, data_file: Path, data: Path, work: Path, yyc: P
     if version.name == "1.2":
         if not patched_code:
             load_translator(yyc)
-            import vita12  # noqa: F401  (writes yyc/all12v)
+            try:
+                import vita12  # noqa: F401  (writes yyc/all12v)
+            except (AssertionError, KeyError, ValueError, IndexError) as exc:
+                raise RuntimeError(f"the Vita changes do not fit the code of this 1.2.3.X version: {exc!r}") from exc
         env["WOH_ASM"] = yyc / "all12v"
         scripts = ["yyc/import12.csx", "yyc/vita12.csx", "utmt_vita_audio.csx", "yyc/tiny_pages.csx"]
         scripts = [resource(f"scripts/{name}") for name in scripts]
