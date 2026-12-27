@@ -1,0 +1,14 @@
+.tooling/
+.tmp/
+build/
+asset_swap/
+logs/
+__pycache__/
+*.py[cod]
+
+# The game never belongs in here
+data.win
+*.apk
+*.vpk
+*.ito
+wohgame*

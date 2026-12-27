@@ -1,0 +1,173 @@
+diff --git a/Alc/ALc.c b/Alc/ALc.c
+index 8b3b1fa..26ba503 100644
+--- a/Alc/ALc.c
++++ b/Alc/ALc.c
+@@ -2448,7 +2448,7 @@ static ALCvoid FreeDevice(ALCdevice *device)
+     almtx_destroy(&device->BackendLock);
+ 
+     ReleaseALBuffers(device);
+-#define FREE_BUFFERSUBLIST(x) al_free((x)->Buffers)
++#define FREE_BUFFERSUBLIST(x) al_free_buffer_batch((x)->Buffers)
+     VECTOR_FOR_EACH(BufferSubList, device->BufferList, FREE_BUFFERSUBLIST);
+ #undef FREE_BUFFERSUBLIST
+     VECTOR_DEINIT(device->BufferList);
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6c46779..2c9cd7b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,6 +1,6 @@
+ # CMake build file list for OpenAL
+ 
+-CMAKE_MINIMUM_REQUIRED(VERSION 3.0.2)
++CMAKE_MINIMUM_REQUIRED(VERSION 3.5)
+ 
+ PROJECT(OpenAL)
+ 
+@@ -1348,11 +1348,13 @@ if(ALSOFT_EMBED_HRTF_DATA)
+     make_hrtf_header(default-48000.mhr "hrtf_default_48000")
+ endif()
+ 
+-ADD_CUSTOM_COMMAND(OUTPUT "${OpenAL_BINARY_DIR}/bsinc_inc.h"
+-    COMMAND "${BSINCGEN_COMMAND}" "${OpenAL_BINARY_DIR}/bsinc_inc.h"
+-    DEPENDS native-tools "${NATIVE_SRC_DIR}bsincgen.c"
+-    VERBATIM
+-)
++IF(NOT EXISTS "${OpenAL_BINARY_DIR}/bsinc_inc.h")
++    ADD_CUSTOM_COMMAND(OUTPUT "${OpenAL_BINARY_DIR}/bsinc_inc.h"
++        COMMAND "${BSINCGEN_COMMAND}" "${OpenAL_BINARY_DIR}/bsinc_inc.h"
++        DEPENDS native-tools "${NATIVE_SRC_DIR}bsincgen.c"
++        VERBATIM
++    )
++ENDIF()
+ SET(ALC_OBJS  ${ALC_OBJS} "${OpenAL_BINARY_DIR}/bsinc_inc.h")
+ 
+ 
+diff --git a/OpenAL32/Include/alu.h b/OpenAL32/Include/alu.h
+index c572fd7..4299c77 100644
+--- a/OpenAL32/Include/alu.h
++++ b/OpenAL32/Include/alu.h
+@@ -98,7 +98,12 @@ extern const struct BSincTable bsinc24;
+ 
+ 
+ typedef union aluVector {
+-    alignas(16) ALfloat v[4];
++    /* Vita's AAPCS guarantees only 8-byte stack alignment.  GCC otherwise
++     * emits a VST1 with a :128 alignment promise when returning this type by
++     * value, even when the caller's hidden result slot is only 8-byte aligned.
++     * That instruction raises a data-abort alignment fault on real hardware.
++     */
++    alignas(8) ALfloat v[4];
+ } aluVector;
+ 
+ inline void aluVectorSet(aluVector *vector, ALfloat x, ALfloat y, ALfloat z, ALfloat w)
+diff --git a/OpenAL32/alBuffer.c b/OpenAL32/alBuffer.c
+index ed71243..320d170 100644
+--- a/OpenAL32/alBuffer.c
++++ b/OpenAL32/alBuffer.c
+@@ -1237,7 +1237,9 @@ static ALbuffer *AllocBuffer(ALCcontext *context)
+         VECTOR_PUSH_BACK(device->BufferList, empty_sublist);
+         sublist = &VECTOR_BACK(device->BufferList);
+         sublist->FreeMask = ~U64(0);
+-        sublist->Buffers = al_calloc(16, sizeof(ALbuffer)*64);
++        /* Keep buffer-object bookkeeping available even after GameMaker's
++         * sample heap is fragmented. Sample PCM remains on the normal path. */
++        sublist->Buffers = al_calloc_buffer_batch(16, sizeof(ALbuffer)*64);
+         if(UNLIKELY(!sublist->Buffers))
+         {
+             VECTOR_POP_BACK(device->BufferList);
+diff --git a/common/almalloc.c b/common/almalloc.c
+index 0d982ca..ecde5d2 100644
+--- a/common/almalloc.c
++++ b/common/almalloc.c
+@@ -4,7 +4,12 @@
+ #include "almalloc.h"
+ 
+ #include <stdlib.h>
++#include <stdint.h>
++#include <stdio.h>
+ #include <string.h>
++#ifdef __vita__
++#include <vitaGL.h>
++#endif
+ #ifdef HAVE_MALLOC_H
+ #include <malloc.h>
+ #endif
+@@ -73,6 +78,50 @@ void al_free(void *ptr)
+ #endif
+ }
+ 
++void *al_calloc_buffer_batch(size_t alignment, size_t size)
++{
++#ifdef __vita__
++    void *base;
++    uintptr_t aligned;
++    size_t total;
++
++    if(alignment < sizeof(void*)) alignment = sizeof(void*);
++    if((alignment & (alignment-1)) != 0 ||
++       size > UINT32_MAX || alignment > UINT32_MAX ||
++       size > UINT32_MAX - (alignment-1) - sizeof(void*))
++        return NULL;
++
++    total = size + (alignment-1) + sizeof(void*);
++    base = vglAlloc((uint32_t)total, VGL_MEM_BUDGET);
++    if(!base)
++    {
++        printf("[OpenAL/CDLG] buffer batch allocation FAILED: %u bytes\n",
++            (unsigned int)size);
++        return NULL;
++    }
++
++    aligned = ((uintptr_t)base + sizeof(void*) + (alignment-1))
++        & ~(uintptr_t)(alignment-1);
++    ((void**)aligned)[-1] = base;
++    memset((void*)aligned, 0, size);
++    printf("[OpenAL/CDLG] buffer batch: %u bytes, %u bytes free\n",
++        (unsigned int)size, (unsigned int)vglMemFree(VGL_MEM_BUDGET));
++    return (void*)aligned;
++#else
++    return al_calloc(alignment, size);
++#endif
++}
++
++void al_free_buffer_batch(void *ptr)
++{
++#ifdef __vita__
++    if(ptr != NULL)
++        vglFree(((void**)ptr)[-1]);
++#else
++    al_free(ptr);
++#endif
++}
++
+ size_t al_get_page_size(void)
+ {
+     static size_t psize = 0;
+diff --git a/common/almalloc.h b/common/almalloc.h
+index a4297cf..e0c4fd0 100644
+--- a/common/almalloc.h
++++ b/common/almalloc.h
+@@ -14,6 +14,10 @@ void *al_malloc(size_t alignment, size_t size);
+ void *al_calloc(size_t alignment, size_t size);
+ void al_free(void *ptr);
+ 
++/* Vita-only reserved-pool path for ALbuffer object batches. */
++void *al_calloc_buffer_batch(size_t alignment, size_t size);
++void al_free_buffer_batch(void *ptr);
++
+ size_t al_get_page_size(void);
+ 
+ /**
+diff --git a/native-tools/CMakeLists.txt b/native-tools/CMakeLists.txt
+index 5e816bb..4b5189b 100644
+--- a/native-tools/CMakeLists.txt
++++ b/native-tools/CMakeLists.txt
+@@ -1,6 +1,6 @@
+-cmake_minimum_required(VERSION 3.0.2)
++cmake_minimum_required(VERSION 3.5)
+ 
+-project(native-tools)
++project(native-tools C)
+ 
+ include(CheckLibraryExists)
+ 

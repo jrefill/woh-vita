@@ -1,0 +1,4165 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 05f006a..5495d63 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -13,7 +13,9 @@ if(PLATFORM STREQUAL "vita")
+       endif()
+     endif()
+ 
+-    set(BACKEND "sdl2")
++    if(NOT BACKEND)
++        set(BACKEND "vita")
++    endif()
+ 
+ elseif(PLATFORM STREQUAL "switch")
+     if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+@@ -33,10 +35,15 @@ project(butterscotch C)
+ 
+ if (PLATFORM STREQUAL "vita")
+     include("${VITASDK}/share/vita.cmake" REQUIRED)
+-    set(VITA_APP_NAME "Butterscotch")
+-    set(VITA_TITLEID  "BUTTRSTCH")
++    set(VITA_APP_NAME "WORLD OF HORROR" CACHE STRING "Name on the LiveArea")
++    set(VITA_TITLEID  "WOHBS0984" CACHE STRING "Title ID")
++    set(VITA_DATA_DIR "ux0:data/wohbs" CACHE STRING "Folder with the game's files, the saves and the log")
++    add_compile_definitions(VITA_DATA_DIR="${VITA_DATA_DIR}")
++    add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=") # no folder names of the build PC in the app
+     set(VITA_VERSION  "01.00")
+-    set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12")
++    set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12 -s CONTENT_ID=")
++    # No NP_COMMUNICATION_ID in param.sfo: with it the trophy setup dialog refuses to open (0x800204C4).
++    set(VITA_LIVEAREA "" CACHE STRING "FILE arguments for the icon and LiveArea images: source;target in the VPK")
+ endif()
+ 
+ set(CMAKE_C_STANDARD 99)
+@@ -474,6 +481,7 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
+         target_include_directories(butterscotch PRIVATE ${CMAKE_SOURCE_DIR}/compat/getopt)
+         add_compile_definitions(NO_STRTOK_R)
+         add_compile_definitions(NO_STRCASECMP)
++        add_compile_definitions(NO_STRINGS_H)
+     endif()
+ 
+     # Butterscotch VM/interpreter profiler
+@@ -520,7 +528,9 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
+         # GLAD
+         add_library(glad STATIC vendor/glad/src/glad.c)
+         target_include_directories(glad PUBLIC vendor/glad/include)
+-        target_compile_options(glad PRIVATE -Wno-unused-but-set-variable)
++        if(NOT MSVC)
++            target_compile_options(glad PRIVATE -Wno-unused-but-set-variable)
++        endif()
+         set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} glad)
+     endif()
+     if(NOT MSVC)
+@@ -588,6 +598,8 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
+         add_compile_definitions(USE_APPKIT)
+         target_compile_definitions(butterscotch PRIVATE GL_SILENCE_DEPRECATION)
+         set(BACKEND_LIBRARIES "-framework Cocoa" "-framework GameController")
++    elseif(BACKEND STREQUAL "vita")
++        set(BACKEND_LIBRARIES SceCtrl_stub SceTouch_stub ScePower_stub z)
+     elseif(BACKEND STREQUAL "noop")
+         if(NOT ENABLE_NOOP_RENDERER)
+             message(FATAL_ERROR "BACKEND=noop requires ENABLE_NOOP_RENDERER=ON")
+@@ -602,9 +614,23 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
+             ${PLATFORM_LIBRARIES}
+             vitaGL
+             stdc++
++            vitashark
+             SceShaccCgExt
++            mathneon
+             taihen_stub
++            SceNpTrophy_stub
++            SceSysmodule_stub
+             SceShaccCg_stub
++            SceGxm_stub
++            SceDisplay_stub
++            SceCommonDialog_stub
++            SceAppMgr_stub
++            SceAudio_stub
++            SceAudioIn_stub
++            SceKernelDmacMgr_stub
++            -Wl,--whole-archive pthread -Wl,--no-whole-archive
++            -Wl,--wrap=sceGxmSetViewport # see src/vita/gxm_viewport.c
++            -Wl,--wrap=al_calloc_buffer_batch -Wl,--wrap=al_free_buffer_batch # see src/vita/main.c
+         )
+     elseif (PLATFORM STREQUAL "switch")
+         set(BUTTERSCOTCH_CONSOLE_LIBS
+@@ -652,10 +678,11 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
+     endif()
+ 
+     if (PLATFORM STREQUAL "vita")
+-        vita_create_self(eboot.bin butterscotch UNSAFE)
++        vita_create_self(eboot.bin butterscotch) # "safe": the port runs without "Enable Unsafe Homebrew"
+         vita_create_vpk(Butterscotch.vpk ${VITA_TITLEID} eboot.bin
+             VERSION ${VITA_VERSION}
+             NAME ${VITA_APP_NAME}
++            FILE ${VITA_LIVEAREA}
+         )
+     elseif (PLATFORM STREQUAL "switch")
+         nx_generate_nacp(OUTPUT Butterscotch.nacp NAME "Butterscotch" AUTHOR "Butterscotch" VERSION "1.0.0")
+diff --git a/src/android/main.c b/src/android/main.c
+index b5b2356..a5cbb6e 100644
+--- a/src/android/main.c
++++ b/src/android/main.c
+@@ -3,6 +3,7 @@
+ #include <stdint.h>
+ #include "string_compat.h"
+ #include <errno.h>
++#include <math.h>
+ #include <sys/stat.h>
+ #include <android/log.h>
+ #include <GLES3/gl3.h>
+@@ -17,6 +18,7 @@
+ #include "stb_ds.h"
+ 
+ #include "log.h"
++#include "loop.h"
+ 
+ #define LOG_TAG "Butterscotch"
+ // ===[ Runner state ]===
+@@ -39,19 +41,29 @@ static float gNormalizedCursorY = 0.0f;
+ static int32_t gProfilerStartedAtFrame = 0;
+ static FILE* gLog = nullptr;
+ 
+-// Android has no platformGetWindowSize like the desktop, so we cache the EGL surface size the host
+-// passes into stepAndDraw and expose it through the getWindowSize hook below.
+-static int32_t gWindowW = 0;
+-static int32_t gWindowH = 0;
++// loop.c is not built here, so window_mouse_get_x/y and window_mouse_set end up in these two.
++// World of Horror's patched cursor code works in a 960x544 window, whatever the real surface size is.
++#define GML_WINDOW_W 960.0
++#define GML_WINDOW_H 544.0
+ 
+-// Returns false until the first frame so callers fall back to the GEN8 default instead of reading 0x0.
++// The game scales mouse positions with this, so it must be the window that they are measured in.
+ static bool androidGetWindowSize(int32_t* outW, int32_t* outH) {
+-    if (gWindowW <= 0 || gWindowH <= 0) return false;
+-    if (outW != nullptr) *outW = gWindowW;
+-    if (outH != nullptr) *outH = gWindowH;
++    if (outW != nullptr) *outW = (int32_t) GML_WINDOW_W;
++    if (outH != nullptr) *outH = (int32_t) GML_WINDOW_H;
+     return true;
+ }
+ 
++void Loop_getMousePos(double* x, double* y) {
++    *x = gNormalizedCursorX * GML_WINDOW_W;
++    *y = gNormalizedCursorY * GML_WINDOW_H;
++}
++
++void Loop_setMousePos(double x, double y) {
++    // Half a pixel in, so that the floor() in window_mouse_get_x/y gives the same pixel back
++    gNormalizedCursorX = (float) ((floor(x) + 0.5) / GML_WINDOW_W);
++    gNormalizedCursorY = (float) ((floor(y) + 0.5) / GML_WINDOW_H);
++}
++
+ // ===[ JNI -> Kotlin push callbacks ]===
+ 
+ static JavaVM* gJvm = nullptr;
+@@ -275,7 +287,7 @@ JNIEXPORT jstring JNICALL JNI_FN(dataWinDetectedGmsVersion)(JNIEnv* env, MAYBE_U
+ // The "Runner arguments" is used for the "--game-args" and for the game_change GML function
+ // Returns the modified array
+ // (From desktop/main.c)
+-static char** extractRunnerArguments(char* rawArguments) {
++char** extractRunnerArguments(char* rawArguments) {
+     // The "saveptr" is used for strtok_r to store its state, so it is thread safe™
+     char* saveptr;
+     // We create a copy because strtok_r completely obliterates the original char buffer
+@@ -354,6 +366,12 @@ static bool startRunnerFromPath(const char* dataWinPath, const char* savesPath,
+     ((GLModernRenderer*) renderer)->hostFramebuffer = gHostFramebuffer;
+     ((GLRenderer*) renderer)->textureFormat = GL_RGBA;
+     OverlayFileSystem* overlayFs = OverlayFileSystem_create(bundleDir, savesPath);
++    // Mods go beside the saves, in a folder that a PC can reach over USB.
++    char* modsPath = (char*) safeMalloc(strlen(savesPath) + 16);
++    sprintf(modsPath, "%s/../mods", savesPath);
++    mkdir(modsPath, 0777);
++    OverlayFileSystem_setModsPath(overlayFs, modsPath);
++    free(modsPath);
+     free(bundleDir);
+ 
+     AudioSystem* audioSystem = (AudioSystem*) MaAudioSystem_create(dataWin);
+@@ -573,6 +591,7 @@ static void androidGamepadEnsureConnected(GamepadSlot* slot, const char* name) {
+     if (gRunner == nullptr || gRunner->gamepads == nullptr) return;
+     if (!slot->connected) {
+         slot->connected = true;
++        slot->deadzone = 0; // o_cursor has its own dead zone and curve
+         gRunner->gamepads->connectedCount++;
+     }
+     if (name != nullptr && name[0] != '\0') {
+@@ -692,11 +711,11 @@ static bool performGameChange(const char* workingDirectory, char* launchParamete
+ 
+ JNIEXPORT jint JNICALL JNI_FN(stepAndDraw)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSED jclass cls, jint winW, jint winH, jfloat deltaTime) {
+     Runner* runner = gRunner;
+-    runner->deltaTime = deltaTime * 1000000;
+-
+     if (runner == nullptr)
+         return BUTTERSCOTCH_DROID_SHOULD_EXIT;
+ 
++    runner->deltaTime = deltaTime * 1000000;
++
+     if (runner->shouldExit)
+         return BUTTERSCOTCH_DROID_SHOULD_EXIT;
+ 
+@@ -725,14 +744,11 @@ JNIEXPORT jint JNICALL JNI_FN(stepAndDraw)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSE
+     if (deltaTime > 0.1f) deltaTime = 0.1f; // cap delta to avoid huge fades on lag spikes
+     runner->audioSystem->vtable->update(runner->audioSystem, deltaTime);
+ 
+-    // winW/winH is the EGL surface size the host gives us; the desktop instead queries it via
+-    // platformGetWindowSize. Cache it so the getWindowSize hook can read it.
++    // winW/winH is the EGL surface size the host gives us; the desktop instead queries it via platformGetWindowSize.
+     if (winW < 1) winW = 1;
+     if (winH < 1) winH = 1;
+     int32_t fbWidth = winW;
+     int32_t fbHeight = winH;
+-    gWindowW = fbWidth;
+-    gWindowH = fbHeight;
+ 
+     Gen8* gen8 = &runner->dataWin->gen8;
+ 
+diff --git a/src/audio/openal/al_audio_system.c b/src/audio/openal/al_audio_system.c
+index 6590ac6..a71b25a 100644
+--- a/src/audio/openal/al_audio_system.c
++++ b/src/audio/openal/al_audio_system.c
+@@ -543,6 +543,7 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
+     char* streamPath = nullptr;
+     float streamPitch = 1.0f;
+     float streamGain = 1.0f;
++    char* externalPath = nullptr; // set when a sound of the game is an external file, which is streamed too
+ 
+     if (isStream) {
+         int32_t streamSlot = soundIndex - AUDIO_STREAM_INDEX_BASE;
+@@ -561,11 +562,23 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
+             return -1;
+         }
+         sound = &dw->sond.sounds[soundIndex];
++        bool external = (sound->flags & AUDIO_ENTRY_FLAG_REGULAR) == AUDIO_ENTRY_FLAG_REGULAR
++            && (sound->flags & (AUDIO_ENTRY_FLAG_IS_EMBEDDED | AUDIO_ENTRY_FLAG_IS_COMPRESSED)) == 0;
++        if (external) {
++            externalPath = resolveExternalPath(ma, sound);
++            if (externalPath == nullptr) {
++                logWarn("Audio: Could not resolve path for sound '%s'\n", sound->name);
++                return -1;
++            }
++            streamPath = externalPath;
++        }
+     }
++    bool streaming = isStream || externalPath != nullptr;
+ 
+     SoundInstance* slot = findFreeSlot(ma);
+     if (slot == nullptr) {
+         logWarn("Audio: No free sound slots for sound %d\n", soundIndex);
++        free(externalPath);
+         return -1;
+     }
+ 
+@@ -579,7 +592,7 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
+     slot->playedSamples = 0;
+     slot->streamLengthSamples = 0;
+ 
+-    if (isStream) {
++    if (streaming) {
+         // Streaming path: open the decoder, queue a few small buffers, and let maUpdate() top them up.
+         // This avoids the multi-hundred-millisecond hang of decoding a whole song into PCM on the main thread.
+         int32_t wavChannels = 0;
+@@ -594,6 +607,7 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
+             v = stb_vorbis_open_filename(streamPath, &err, nullptr);
+             if (v == nullptr) {
+                 logWarn("Audio: Failed to open stream '%s' (stb_vorbis err %d)\n", streamPath, err);
++                free(externalPath);
+                 return -1;
+             }
+         }
+@@ -620,7 +634,7 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
+         }
+         slot->streamLengthSeconds = slot->streamSampleRate > 0
+             ? (float) slot->streamLengthSamples / (float) slot->streamSampleRate : 0.0f;
+-        if (slot->streamLengthSeconds > 0.0f)
++        if (isStream && slot->streamLengthSeconds > 0.0f)
+             ma->streams[soundIndex - AUDIO_STREAM_INDEX_BASE].lengthSeconds = slot->streamLengthSeconds;
+         slot->decodeScratch = (int16_t*)safeMalloc(AL_STREAM_BUFFER_SAMPLES * slot->streamChannels * sizeof(int16_t));
+ 
+@@ -638,6 +652,7 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
+             slot->streaming = false;
+             slot->vorbis = nullptr;
+             slot->decodeScratch = nullptr;
++            free(externalPath);
+             return -1;
+         }
+ 
+@@ -662,6 +677,7 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
+             slot->streaming = false;
+             slot->vorbis = nullptr;
+             slot->decodeScratch = nullptr;
++            free(externalPath);
+             return -1;
+         }
+     } else {
+@@ -676,12 +692,7 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
+             logWarn("Audio: alGenSources/alGenBuffers failed for sound %d (srcErr=%d bufErr=%d)\n", soundIndex, srcErr, bufErr);
+             return -1;
+         }
+-        bool isRegular = (sound->flags & AUDIO_ENTRY_FLAG_REGULAR) == AUDIO_ENTRY_FLAG_REGULAR;
+-        bool isEmbedded = (sound->flags & AUDIO_ENTRY_FLAG_IS_EMBEDDED) != 0;
+-        bool isCompressed = (sound->flags & AUDIO_ENTRY_FLAG_IS_COMPRESSED) != 0;
+-        bool inAudo = !isRegular || isEmbedded || isCompressed;
+-
+-        if (inAudo) {
++        {
+            // Embedded audio: decode from AUDO chunk memory
+             if (0 > sound->audioFile || (uint32_t) sound->audioFile >= ma->base.audioGroups[sound->audioGroup]->audo.count) {
+                 logWarn("Audio: Invalid audio file index %d for sound '%s'\n", sound->audioFile, sound->name);
+@@ -771,47 +782,9 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
+             alSourcei(slot->alSource, AL_BUFFER, slot->alBuffer);
+             free(decodedData);
+             decodedData = nullptr;
+-        } else {
+-            // External audio: load from file
+-            char* path = resolveExternalPath(ma, sound);
+-            if (path == nullptr) {
+-                logWarn("Audio: Could not resolve path for sound '%s'\n", sound->name);
+-                alDeleteSources(1, &slot->alSource);
+-                alDeleteBuffers(1, &slot->alBuffer);
+-                return -1;
+-            }
+-
+-            int channels;
+-            int sample_rate;
+-            short* data = NULL;
+-            int len = stb_vorbis_decode_filename(path, &channels, &sample_rate, &data);
+-            if (len <= 0 || data == nullptr) {
+-                logWarn("Audio: stb_vorbis_decode failed for '%s' path='%s' len=%d\n", sound->name, path, len);
+-                free(path);
+-                alDeleteSources(1, &slot->alSource);
+-                alDeleteBuffers(1, &slot->alBuffer);
+-                return -1;
+-            }
+-            alBufferData(
+-                slot->alBuffer,
+-                (channels == 2) ? AL_FORMAT_STEREO16 : AL_FORMAT_MONO16,
+-                (void*)data,
+-                len*channels*sizeof(uint16_t),
+-                sample_rate
+-            );
+-            if (alGetError() != AL_NO_ERROR) {
+-                logWarn("Audio: alBufferData failed for external '%s'\n", sound->name);
+-                free(data);
+-                free(path);
+-                alDeleteSources(1, &slot->alSource);
+-                alDeleteBuffers(1, &slot->alBuffer);
+-                return -1;
+-            }
+-            alSourcei(slot->alSource, AL_BUFFER, slot->alBuffer);
+-            if(data != NULL) free(data);
+-            free(path);
+         }
+     }
++    free(externalPath);
+ 
+     // Apply properties
+     float volume = isStream ? streamGain : sound->volume;
+@@ -824,7 +797,7 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
+     }
+     // AL_LOOPING on a streaming source only loops the currently-playing buffer, not the whole queue,
+     // so streaming looping is handled by streamFillBuffer calling stb_vorbis_seek_start when the decoder runs out.
+-    if (!isStream)
++    if (!streaming)
+         alSourcei(slot->alSource, AL_LOOPING, loop ? AL_TRUE : AL_FALSE);
+ 
+     // Set up instance tracking
+@@ -841,7 +814,7 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
+     // Track unique IDs for disambiguation
+     ma->nextInstanceCounter++;
+ 
+-    if (isStream) {
++    if (streaming) {
+         slot->pendingStart = true;
+     } else {
+         alSourcePlay(slot->alSource);
+diff --git a/src/audio/openal/al_audio_system.h b/src/audio/openal/al_audio_system.h
+index eade43e..1cb7ce4 100644
+--- a/src/audio/openal/al_audio_system.h
++++ b/src/audio/openal/al_audio_system.h
+@@ -18,7 +18,7 @@
+ // This is the index space that the native runner uses
+ #define AUDIO_STREAM_INDEX_BASE 300000
+ 
+-#define AL_STREAM_BUFFER_COUNT 4
++#define AL_STREAM_BUFFER_COUNT 8
+ #define AL_STREAM_BUFFER_SAMPLES 4096
+ 
+ struct stb_vorbis;
+diff --git a/src/backends/vita.c b/src/backends/vita.c
+new file mode 100644
+index 0000000..c1fb7af
+--- /dev/null
++++ b/src/backends/vita.c
+@@ -0,0 +1,184 @@
++#include "common.h"
++#include "platformdefs.h"
++#include "gettime.h"
++#include "gl/gl_renderer.h"
++#include "vita/vita_textures.h"
++#include "runner_keyboard.h"
++#include "runner_mouse.h"
++#include "runner_gamepad.h"
++
++#include <malloc.h>
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <psp2/appmgr.h>
++#include <psp2/ctrl.h>
++#include <psp2/kernel/threadmgr.h>
++#include <psp2/touch.h>
++#include <vitaGL.h>
++
++// Native Vita backend: vitaGL for the screen, sticks and touch for the mouse.
++// Same controls as the YoYo Loader build (vita/keys.ini): Cross / touch: left button, Circle: right button.
++// The game's own o_cursor code moves the cursor: the left stick is gamepad 0, the D-pad is F6-F9.
++
++#define SCREEN_W 960
++#define SCREEN_H 544
++
++static Runner* g_runner = NULL;
++static double cursorX = SCREEN_W / 2, cursorY = SCREEN_H / 2;
++static uint64_t frameWorkStart = 0;
++static uint32_t previousPad = 0;
++static bool touching = false;
++static bool leftWasDown = false;
++
++bool platformInit(MAYBE_UNUSED int32_t reqW, MAYBE_UNUSED int32_t reqH, MAYBE_UNUSED const char* title, MAYBE_UNUSED bool headless, MAYBE_UNUSED bool fullscreen) {
++    sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
++    sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
++    return true;
++}
++
++void platformExit(void) {}
++
++bool platformGetWindowSize(int32_t* outW, int32_t* outH) {
++    *outW = SCREEN_W;
++    *outH = SCREEN_H;
++    return true;
++}
++
++bool platformGetScaledWindowSize(int32_t* outW, int32_t* outH) { return platformGetWindowSize(outW, outH); }
++void platformSetWindowSize(MAYBE_UNUSED int32_t width, MAYBE_UNUSED int32_t height) {}
++void platformSetWindowTitle(MAYBE_UNUSED const char* title) {}
++void* platformGetProcAddress(const char* name) { return vglGetProcAddress(name); }
++
++void platformInitFunctions(Runner* runner) {
++    g_runner = runner;
++    runner->setCursor = NULL;
++    runner->currentCursor = GML_CR_DEFAULT;
++}
++
++void platformGetMousePos(double* xPos, double* yPos) {
++    *xPos = cursorX;
++    *yPos = cursorY;
++}
++
++void platformSetMousePos(double x, double y) {
++    cursorX = x < 0 ? 0 : x > SCREEN_W - 1 ? SCREEN_W - 1 : x;
++    cursorY = y < 0 ? 0 : y > SCREEN_H - 1 ? SCREEN_H - 1 : y;
++}
++
++// Test: load every texture page, to see that they fit (allpages.txt).
++static void loadAllPages(void) {
++    int failed = 0;
++    uint32_t count = VitaTextures_GetPageCount();
++    for (uint32_t i = 0; i < count; i++) if (!GLRenderer_ensureTextureLoaded((GLRenderer*) g_runner->renderer, i)) failed++;
++    logInfo("ALLPAGES %u pages, %d failed\n", (unsigned) count, failed);
++}
++
++// Once per second: frame rate, and the average and longest time a frame's work took before presenting it.
++static void frameStats(uint64_t workNs) {
++    static uint32_t frames = 0;
++    static uint64_t since = 0, total = 0, longest = 0;
++    uint64_t now = nowNanos();
++    frames++;
++    total += workNs;
++    if (workNs > longest) longest = workNs;
++    if (since == 0) since = now;
++    if (now - since < 1000000000ull) return;
++    if (g_runner != NULL && g_runner->frameCount > 400 && getenv("BS_ALL_PAGES") != NULL) {
++        loadAllPages();
++        unsetenv("BS_ALL_PAGES");
++    }
++    if (g_runner != NULL)
++        logInfo("STAT frame %d room %s fps %.1f work %.1f ms longest %.1f ms free vram %u KB ram %u KB heap used %u KB\n", g_runner->frameCount,
++            g_runner->currentRoom != NULL ? g_runner->currentRoom->name : "?", frames * 1e9 / (double) (now - since),
++            total / 1e6 / frames, longest / 1e6, (unsigned) (vglMemFree(VGL_MEM_VRAM) >> 10), (unsigned) (vglMemFree(VGL_MEM_RAM) >> 10), (unsigned) (mallinfo().uordblks >> 10));
++    frames = 0;
++    total = longest = 0;
++    since = now;
++}
++
++void VitaLog_flush(void); // vita/log.c
++
++void platformSwapBuffers(void) {
++    VitaLog_flush();
++    if (frameWorkStart != 0) frameStats(nowNanos() - frameWorkStart);
++    vglSwapBuffers(GL_FALSE);
++}
++
++static double axis(uint8_t raw) {
++    return ((double) raw - 127.5) / 127.5; // o_cursor has its own dead zone and curve
++}
++
++static double clampTo(double v, double limit) { return v < 0 ? 0 : v > limit ? limit : v; }
++
++// L and R held together for 3 seconds restart the app. The game's own reset (Q) also ended the run for good;
++// this one leaves the last save alone. Letting go of either one starts the count again.
++static void resetHold(uint32_t buttons) {
++    static uint64_t since = 0;
++    const uint32_t both = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER;
++    if ((buttons & both) != both) { since = 0; return; }
++    if (since == 0) since = nowNanos();
++    if (nowNanos() - since < 3000000000ull) return;
++    since = 0;
++    logInfo("Vita: L+R held, restarting\n");
++    glFinish();
++    int result = sceAppMgrLoadExec("app0:eboot.bin", NULL, NULL);
++    if (result < 0) { logError("Vita: restart failed: %x\n", result); return; }
++    while (true) sceKernelDelayThread(1000000); // the system ends this process
++}
++
++bool platformHandleEvents(void) {
++    frameWorkStart = nowNanos();
++    if (InputRecording_isPlaybackActive(globalInputRecording)) return false;
++
++    SceCtrlData pad;
++    memset(&pad, 0, sizeof(pad));
++    pad.lx = pad.ly = 128;
++    sceCtrlPeekBufferPositive(0, &pad, 1);
++
++    GamepadSlot* slot = &g_runner->gamepads->slots[0];
++    slot->connected = true;
++    slot->deadzone = 0;
++    slot->axisValue[0] = (float) axis(pad.lx);
++    slot->axisValue[1] = (float) axis(pad.ly);
++    g_runner->gamepads->connectedCount = 1;
++
++    // The cursor jumps to the finger first and presses one frame later, so buttons see the hover.
++    SceTouchData touch;
++    memset(&touch, 0, sizeof(touch));
++    sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
++    bool finger = touch.reportNum > 0;
++    if (finger) {
++        cursorX = clampTo(touch.report[0].x / 2.0, SCREEN_W - 1);
++        cursorY = clampTo(touch.report[0].y / 2.0, SCREEN_H - 1);
++    }
++
++    bool left = (pad.buttons & SCE_CTRL_CROSS) != 0 || (finger && touching);
++    touching = finger;
++    if (left != leftWasDown) {
++        if (left) RunnerMouse_onButtonDown(g_runner->mouse, GML_MB_LEFT);
++        else RunnerMouse_onButtonUp(g_runner->mouse, GML_MB_LEFT);
++        leftWasDown = left;
++    }
++
++    uint32_t pressed = pad.buttons & ~previousPad, released = previousPad & ~pad.buttons;
++    previousPad = pad.buttons;
++    resetHold(pad.buttons);
++    if (pressed & SCE_CTRL_CIRCLE) RunnerMouse_onButtonDown(g_runner->mouse, GML_MB_RIGHT);
++    if (released & SCE_CTRL_CIRCLE) RunnerMouse_onButtonUp(g_runner->mouse, GML_MB_RIGHT);
++    static const struct { uint32_t button; int32_t key; } keys[] = {
++        { SCE_CTRL_UP, 117 }, { SCE_CTRL_DOWN, 118 }, { SCE_CTRL_LEFT, 119 }, { SCE_CTRL_RIGHT, 120 },
++        { SCE_CTRL_LTRIGGER, 'Q' }, { SCE_CTRL_RTRIGGER, 'E' }, // previous and next page
++    };
++    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++        if (pressed & keys[i].button) RunnerKeyboard_onKeyDown(g_runner->keyboard, keys[i].key);
++        if (released & keys[i].button) RunnerKeyboard_onKeyUp(g_runner->keyboard, keys[i].key);
++    }
++    return false;
++}
++
++void platformSleepUntil(uint64_t time) {
++    int64_t remaining = (int64_t) time - (int64_t) nowNanos();
++    if (remaining > 0) sceKernelDelayThread((SceUInt) (remaining / 1000));
++}
+diff --git a/src/cli/args.c b/src/cli/args.c
+index 92eab79..f51cb64 100644
+--- a/src/cli/args.c
++++ b/src/cli/args.c
+@@ -203,7 +203,11 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
+ #endif
+ 
+     // We need this if we run the parseCommandLineArgs on the same process twice
++#ifdef _MSC_VER
++    optind = 1; // the bundled getopt has no glibc-style reset at 0
++#else
+     optind = 0;
++#endif
+     int opt;
+     while ((opt = getopt_long(argc, argv, "", longOptions, nullptr)) != -1) {
+         switch (opt) {
+diff --git a/src/cli/main.c b/src/cli/main.c
+index e4dc8cd..bad12b4 100644
+--- a/src/cli/main.c
++++ b/src/cli/main.c
+@@ -124,7 +124,31 @@ void platformLog(const logType type, const char *format, va_list va) {
+     vfprintf(out, format, va);
+ }
+ 
++#ifdef _MSC_VER
++// Prints the call stack when the program crashes (PC debugging only).
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <dbghelp.h>
++#pragma comment(lib, "dbghelp.lib")
++static LONG WINAPI crashStack(EXCEPTION_POINTERS* e) {
++    HANDLE p = GetCurrentProcess(); CONTEXT c = *e->ContextRecord; STACKFRAME64 f; memset(&f, 0, sizeof f);
++    fflush(stdout); fprintf(stderr, "\nCRASH %08lx\n", (unsigned long)e->ExceptionRecord->ExceptionCode);
++    SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME); SymInitialize(p, NULL, TRUE);
++    f.AddrPC.Offset = c.Rip; f.AddrFrame.Offset = c.Rbp; f.AddrStack.Offset = c.Rsp; f.AddrPC.Mode = f.AddrFrame.Mode = f.AddrStack.Mode = AddrModeFlat;
++    for (int i = 0; i < 24 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, p, GetCurrentThread(), &f, &c, NULL, SymFunctionTableAccess64, SymGetModuleBase64, NULL); i++) {
++        char b[sizeof(SYMBOL_INFO) + 256]; SYMBOL_INFO* y = (SYMBOL_INFO*)b; y->SizeOfStruct = sizeof(SYMBOL_INFO); y->MaxNameLen = 255; DWORD64 d; DWORD d2; IMAGEHLP_LINE64 l; l.SizeOfStruct = sizeof l;
++        bool s = SymFromAddr(p, f.AddrPC.Offset, &d, y), g = SymGetLineFromAddr64(p, f.AddrPC.Offset, &d2, &l);
++        fprintf(stderr, "  %s %s:%lu\n", s ? y->Name : "?", g ? l.FileName : "?", g ? (unsigned long)l.LineNumber : 0ul);
++    }
++    fflush(stderr); return EXCEPTION_EXECUTE_HANDLER;
++}
++#endif
++
+ int main(int argc, char* argv[]) {
++#ifdef _MSC_VER
++    SetUnhandledExceptionFilter(crashStack);
++#endif
++
+     setbuf(stderr, NULL);
+ 
+     char** menuArguments = NULL;
+diff --git a/src/data_win.h b/src/data_win.h
+index 3d94e50..dad9e63 100644
+--- a/src/data_win.h
++++ b/src/data_win.h
+@@ -432,6 +432,7 @@ typedef struct {
+     // ASCII fast-path lookup: glyphLUT[ch] for ch < 128, populated by Font_buildGlyphLUT after glyphs[] is filled.
+     // Lets TextUtils_findGlyph skip the linear scan over glyphs[] for the (overwhelmingly common) ASCII case.
+     FontGlyph* glyphLUT[128];
++    bool glyphsSorted; // characters strictly ascending, so TextUtils_findGlyph can use a binary search
+     // Sprite font fields (only valid when isSpriteFont is true)
+     bool isSpriteFont;
+     int32_t spriteIndex; // source sprite index (-1 for regular fonts)
+@@ -442,8 +443,10 @@ typedef struct {
+ // Builds the ASCII fast-path lookup table from font->glyphs. Call after glyphs[] is fully populated.
+ static inline void Font_buildGlyphLUT(Font* font) {
+     memset(font->glyphLUT, 0, sizeof(font->glyphLUT));
++    font->glyphsSorted = true;
+     repeat(font->glyphCount, i) {
+         FontGlyph* g = &font->glyphs[i];
++        if (i > 0 && font->glyphs[i - 1].character >= g->character) font->glyphsSorted = false;
+         if (128 > g->character && font->glyphLUT[g->character] == nullptr) {
+             font->glyphLUT[g->character] = g;
+         }
+diff --git a/src/gl/gl_renderer.c b/src/gl/gl_renderer.c
+index 7d559d6..40a7778 100644
+--- a/src/gl/gl_renderer.c
++++ b/src/gl/gl_renderer.c
+@@ -8,6 +8,7 @@
+ #include <GLES3/gl3.h>
+ #elif PLATFORM_VITA
+ #include <vitaGL.h>
++#include <psp2/io/stat.h>
+ #include "vita_textures.h"
+ #else
+ #include <glad/glad.h>
+@@ -321,6 +322,82 @@ static GLShaderUniform* getShaderUniform(GMLShader* shader, const char* name, GL
+ 
+ // ===[ Batch Flush ]===
+ 
++#ifdef PLATFORM_VITA
++static int32_t swapPageOf(GLRenderer* gl, GLuint textureId) {
++    repeat(gl->textureCount, i) if (gl->glTextures[i] == textureId) return VitaTextures_HasPalette((int) i) ? (int32_t) i : -1;
++    return -1;
++}
++
++// Reads the palette that the game last gave to shd_pal_swapper, walking its rows like the shader does.
++static void swapReadPalette(GLRenderer* gl) {
++    GLModernRenderer* modernGl = (GLModernRenderer*) gl;
++    modernGl->swapDirty = false;
++    modernGl->swapKey = modernGl->swapCount = 0;
++    int32_t page = swapPageOf(gl, modernGl->swapTexture);
++    if (page < 0 || !gl->textureLoaded[page] || modernGl->swapTexel[1] <= 0) return;
++    float w = (float) gl->textureWidths[page], h = (float) gl->textureHeights[page];
++    uint32_t keyX = (uint32_t) (modernGl->swapUVs[0] * w), newX = (uint32_t) ((modernGl->swapUVs[0] + modernGl->swapTexel[0] * modernGl->swapIndex) * w);
++    int32_t firstY = (int32_t) (modernGl->swapUVs[1] * h), endY = (int32_t) (modernGl->swapUVs[3] * h);
++    if (firstY < 0 || endY <= firstY || endY - firstY > 64 || endY > (int32_t) h || newX >= (uint32_t) w) return;
++    uint32_t key = 2166136261u;
++    for (int32_t y = firstY; y < endY; y++) {
++        uint32_t from = VitaTextures_PageColor(page, keyX, y), to = VitaTextures_PageColor(page, newX, y);
++        modernGl->swapFrom[modernGl->swapCount] = from;
++        modernGl->swapTo[modernGl->swapCount++] = to;
++        key = (key ^ from) * 16777619u;
++        key = (key ^ to) * 16777619u;
++    }
++    modernGl->swapKey = key != 0 ? key : 1;
++}
++
++static void swapUseShader(GLModernRenderer* modernGl) {
++    bool scan = modernGl->swapScan.compiled && modernGl->swapStrength > 0.0f && modernGl->swapScale > 0.0f;
++    glUseProgram(scan ? modernGl->swapScan.shaderId : modernGl->swapFast.shaderId);
++    if (scan) glUniform2f(modernGl->swapScanUniform, modernGl->swapStrength * 0.15f, 1.0f / modernGl->swapScale);
++}
++
++// Call with "textureId" bound to the active unit. Gives it the right palette, and returns true when it was drawn with
++// shd_pal_swapper selected and the plain shader has been put in use instead (undo that with glUseProgram afterwards).
++static bool swapPrepare(GLRenderer* gl, GLuint textureId) {
++    GLModernRenderer* modernGl = (GLModernRenderer*) gl;
++    if (!VitaTextures_IsPaletted()) return false;
++    int32_t page = swapPageOf(gl, textureId);
++    if (gl->base.currentShader != -1 && gl->base.currentShader == modernGl->swapShader && modernGl->swapFast.compiled && !gl->alphaTestEnable) {
++        if (modernGl->swapDirty) swapReadPalette(gl);
++        if (modernGl->swapKey != 0 && page >= 0
++            && VitaTextures_SelectPalette(page, modernGl->swapKey, modernGl->swapFrom, modernGl->swapTo, modernGl->swapCount)) {
++            swapUseShader(modernGl);
++            return true;
++        }
++        if (modernGl->swapKey != 0 && textureId == gl->whiteTexture) {
++            if (modernGl->swapWhite == 0) glGenTextures(1, &modernGl->swapWhite);
++            glBindTexture(GL_TEXTURE_2D, modernGl->swapWhite);
++            if (modernGl->swapWhiteKey != modernGl->swapKey) {
++                uint32_t white = VitaTextures_SwapColor(0xFFFFFFFFu, modernGl->swapFrom, modernGl->swapTo, modernGl->swapCount);
++                glTexImage2D(GL_TEXTURE_2D, 0, gl->textureFormat, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
++                modernGl->swapWhiteKey = modernGl->swapKey;
++            }
++            swapUseShader(modernGl);
++            return true;
++        }
++        static uint32_t slow = 0;
++        if (slow++ % 1000 == 0) logWarn("GL: %u draws used the slow palette shader (texture %u, page %d)\n", slow, textureId, (int) page);
++        int32_t palettePage = swapPageOf(gl, modernGl->swapTexture); // the shader reads the original palette sprite
++        if (palettePage >= 0 && palettePage != page) {
++            glBindTexture(GL_TEXTURE_2D, modernGl->swapTexture);
++            VitaTextures_SelectPalette(palettePage, 0, nullptr, nullptr, 0);
++            glBindTexture(GL_TEXTURE_2D, textureId);
++        }
++    }
++    if (page >= 0) VitaTextures_SelectPalette(page, 0, nullptr, nullptr, 0);
++    return false;
++}
++#endif
++
++#ifndef PLATFORM_VITA
++static uint8_t* overdrawPixels[64]; // kept only for BS_OVERDRAW
++#endif
++
+ static void flushBatch(GLRenderer* gl) {
+     GLModernRenderer* modernGl = (GLModernRenderer*) gl;
+ 
+@@ -340,18 +417,70 @@ static void flushBatch(GLRenderer* gl) {
+         if (modernGl->batchLocalUV) glUniform4fv(modernGl->uTextureRect, 1, modernGl->batchUVRect);
+     }
+ 
++#ifdef PLATFORM_VITA
++    bool swapped = swapPrepare(gl, modernGl->currentTextureId);
++#endif
++
+     int32_t indexCount = modernGl->batchCount * INDICES_PER_QUAD;
+ 
+     glBindBuffer(GL_ARRAY_BUFFER, modernGl->vbo);
+ #ifdef PLATFORM_VITA
+-    int32_t totalVboSize = MAX_QUADS * VERTICES_PER_QUAD * sizeof(GlVertex);
+-    vglBufferData(GL_ARRAY_BUFFER, (void*)gl->vertexData);
+-    gl->vertexData = (GlVertex*)vglAllocFromScratch((size_t)totalVboSize);
+-    //glBufferData(GL_ARRAY_BUFFER, totalVboSize, (void*)gl->vertexData, GL_DYNAMIC_DRAW);
++    size_t usedBytes = (size_t) modernGl->batchCount * ((modernGl->batchType == BATCHTYPE_QUAD) ? VERTICES_PER_QUAD : VERTICES_PER_TRIANGLE) * sizeof(GlVertex);
++    void* scratch = vglAllocFromScratch(usedBytes);
++    memcpy(scratch, gl->vertexData, usedBytes);
++    vglBufferData(GL_ARRAY_BUFFER, scratch);
+ #else
+     int32_t singleVertexCount = (modernGl->batchType == BATCHTYPE_QUAD) ? VERTICES_PER_QUAD : VERTICES_PER_TRIANGLE;
+     int32_t vertexCount = modernGl->batchCount * singleVertexCount;
+     glBufferData(GL_ARRAY_BUFFER, vertexCount * sizeof(GlVertex), gl->vertexData, GL_STREAM_DRAW);
++    // BS_OVERDRAW prints, every 30 frames, how many full screens of pixels were drawn, per shader (-1 = the default one).
++    static int measuring = -1;
++    if (measuring == -1) measuring = getenv("BS_OVERDRAW") != nullptr;
++    if (measuring) {
++        static double area[8], kinds[4]; static int draws[8], quads[8]; static int32_t areaFrame = -1;
++        int32_t frame = gl->base.runner->frameCount;
++        if (frame != areaFrame) {
++            if (areaFrame >= 0 && areaFrame % 30 == 0) repeat(8, k) if (draws[k]) fprintf(stderr, "OVERDRAW %d shader %d screens %.2f draws %d shapes %d\n", areaFrame, (int) k - 1, area[k] / 4, draws[k], quads[k]);
++            if (areaFrame >= 0 && areaFrame % 30 == 0) fprintf(stderr, "KINDS %d invisible %.2f opaque %.2f cutout %.2f translucent %.2f\n", areaFrame, kinds[0] / 4, kinds[1] / 4, kinds[2] / 4, kinds[3] / 4);
++            memset(kinds, 0, sizeof(kinds));
++            memset(area, 0, sizeof(area)); memset(draws, 0, sizeof(draws)); memset(quads, 0, sizeof(quads));
++            areaFrame = frame;
++        }
++        const float* m = gl->base.gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION].m;
++        int k = gl->base.currentShader + 1;
++        draws[k]++;
++        quads[k] += modernGl->batchCount;
++        for (int32_t q = 0; q < modernGl->batchCount; q++) {
++            GlVertex* v = gl->vertexData + q * singleVertexCount;
++            float x0 = 9, y0 = 9, x1 = -9, y1 = -9;
++            repeat(singleVertexCount, c) {
++                float x = fminf(1, fmaxf(-1, m[0] * v[c].x + m[4] * v[c].y + m[12])), y = fminf(1, fmaxf(-1, m[1] * v[c].x + m[5] * v[c].y + m[13]));
++                x0 = fminf(x0, x); x1 = fmaxf(x1, x); y0 = fminf(y0, y); y1 = fmaxf(y1, y);
++            }
++            area[k] += (x1 - x0) * (y1 - y0);
++            // kinds: 0 invisible (vertex alpha 0), 1 opaque, 2 has see-through pixels, 3 half-transparent colour
++            float a0 = 255, a1 = 0; repeat(singleVertexCount, c) { a0 = fminf(a0, v[c].a); a1 = fmaxf(a1, v[c].a); }
++            int kind = a1 == 0 ? 0 : a0 < 255 ? 3 : 1;
++            int32_t page = -1; repeat(gl->originalTexturePageCount, t) if (gl->glTextures[t] == modernGl->currentTextureId) page = (int32_t) t;
++            if (kind == 1 && page >= 0 && overdrawPixels[page] != nullptr) {
++                float u0 = 1, u1 = 0, w0 = 1, w1 = 0;
++                repeat(singleVertexCount, c) { u0 = fminf(u0, v[c].u); u1 = fmaxf(u1, v[c].u); w0 = fminf(w0, v[c].v); w1 = fmaxf(w1, v[c].v); }
++                int W = gl->textureWidths[page], H = gl->textureHeights[page];
++                for (int py = (int) (w0 * H + .5f); py < (int) (w1 * H + .5f) && kind == 1; py++) for (int px = (int) (u0 * W + .5f); px < (int) (u1 * W + .5f); px++) if (overdrawPixels[page][(py * W + px) * 4 + 3] != 255) { kind = 2; break; }
++            }
++            kinds[kind] += (x1 - x0) * (y1 - y0);
++            if (frame % 30 == 0 && (x1 - x0) * (y1 - y0) > 0.6f) fprintf(stderr, "BIG %d kind %d screens %.2f page %d\n", frame, kind, (x1 - x0) * (y1 - y0) / 4, (int) page);
++        }
++    }
++    // BS_DRAW_HASH prints one hash of all vertices per frame, to compare two runs.
++    static int hashing = -1;
++    if (hashing == -1) hashing = getenv("BS_DRAW_HASH") != nullptr;
++    if (hashing) {
++        static uint32_t hash = 2166136261u; static int32_t hashFrame = -1;
++        if (gl->base.runner->frameCount != hashFrame) { if (hashFrame >= 0) fprintf(stderr, "DRAWHASH %d %08x\n", hashFrame, hash); hashFrame = gl->base.runner->frameCount; hash = 2166136261u; }
++        const uint8_t* bytes = (const uint8_t*) gl->vertexData;
++        for (size_t b = 0; b < vertexCount * sizeof(GlVertex); b++) hash = (hash ^ bytes[b]) * 16777619u;
++    }
+ #endif
+ 
+ 
+@@ -369,11 +498,14 @@ static void flushBatch(GLRenderer* gl) {
+         glEnableVertexAttribArray(2);
+     }
+ 
++    if (modernGl->batchOpaque) glDisable(GL_BLEND);
+     if (modernGl->batchType == BATCHTYPE_QUAD) {
+         glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_SHORT, nullptr);
+     } else if (modernGl->batchType == BATCHTYPE_TRIANGLE) {
+         glDrawArrays(GL_TRIANGLES, 0, modernGl->batchCount * VERTICES_PER_TRIANGLE);
+     }
++    if (modernGl->batchOpaque) glEnable(GL_BLEND);
++    modernGl->batchOpaque = false;
+ 
+     if (!hasVAO()) {
+         glDisableVertexAttribArray(0);
+@@ -381,6 +513,10 @@ static void flushBatch(GLRenderer* gl) {
+         glDisableVertexAttribArray(2);
+     }
+ 
++#ifdef PLATFORM_VITA
++    if (swapped) glUseProgram(modernGl->gmlShaders[gl->base.currentShader].shaderId);
++#endif
++
+     modernGl->batchCount = 0;
+     if (gl->base.currentShader == -1 && modernGl->batchLocalUV) glUniform1i(modernGl->uLocalUV, 0);
+ }
+@@ -390,7 +526,7 @@ static void flushIfNeededAndSetActiveState(GLRenderer* gl, BatchType batchType,
+     
+     if (modernGl->batchCount != 0) {
+         // TODO: This should be changed down the road from MAX_QUADS to MAX_WHATEVER_BATCH_TYPE_ARE_WE_USING
+-        if (modernGl->batchType != batchType || modernGl->currentTextureId != textureId || modernGl->batchLocalUV || modernGl->batchCount == MAX_QUADS) {
++        if (modernGl->batchType != batchType || modernGl->currentTextureId != textureId || modernGl->batchLocalUV || modernGl->batchOpaque || modernGl->batchCount == MAX_QUADS) {
+             flushBatch(gl);
+         }
+     }
+@@ -523,7 +659,15 @@ static void glPrimitiveEnd(Renderer* renderer) {
+         glActiveTexture(sampler ? GL_TEXTURE0 + sampler->samplerSlot : GL_TEXTURE1);
+         glBindTexture(GL_TEXTURE_2D, textureId);
+         glBindBuffer(GL_ARRAY_BUFFER, modernGl->vbo);
++#ifdef PLATFORM_VITA
++        // Not glBufferData: that would free the buffer's memory, which flushBatch() took from vitaGL's scratch pool.
++        bool swapped = swapPrepare(gl, textureId);
++        void* scratch = vglAllocFromScratch(count * sizeof(GlVertex));
++        memcpy(scratch, modernGl->primitiveVertices, count * sizeof(GlVertex));
++        vglBufferData(GL_ARRAY_BUFFER, scratch);
++#else
+         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(count * sizeof(GlVertex)), modernGl->primitiveVertices, GL_DYNAMIC_DRAW);
++#endif
+ 
+         if (hasVAO()) {
+             glBindVertexArray(modernGl->vao);
+@@ -543,6 +687,9 @@ static void glPrimitiveEnd(Renderer* renderer) {
+             glUniform1i(modernGl->uLocalUV, 1);
+         }
+         glDrawArrays(mode, 0, count);
++#ifdef PLATFORM_VITA
++        if (swapped) glUseProgram(modernGl->gmlShaders[renderer->currentShader].shaderId);
++#endif
+         if (renderer->currentShader == -1) glUniform1i(modernGl->uLocalUV, 0);
+ 
+         if (!hasVAO()) {
+@@ -576,10 +723,86 @@ static void glDrawVertex(Renderer* renderer, float x, float y, float z, uint32_t
+ 
+ // ===[ Vtable Implementations ]===
+ 
++#ifdef PLATFORM_VITA
++// Compiled shaders are kept in shader_cache, because compiling them took 7 seconds of every start.
++// File: magic, checksum of the rest, then size and bytes of the vertex and of the fragment shader.
++// Raise SHADER_CACHE_MAGIC when vitaGL or fixShaderForVita changes.
++#define SHADER_CACHE_MAGIC 0x31435342u
++#define SHADER_CACHE_MAX (512 * 1024)
++
++static uint64_t shaderHash(uint64_t hash, const void* data, size_t size) {
++    const uint8_t* bytes = (const uint8_t*) data;
++    repeat(size, i) hash = (hash ^ bytes[i]) * 1099511628211ull;
++    return hash;
++}
++
++static void shaderCachePath(char* path, size_t size, const char* vertexSource, const char* fragmentSource) {
++    uint64_t hash = shaderHash(14695981039346656037ull, vertexSource, strlen(vertexSource) + 1);
++    hash = shaderHash(hash, fragmentSource, strlen(fragmentSource) + 1);
++    snprintf(path, size, VITA_DATA_DIR "/shader_cache/%016llx.bin", (unsigned long long) hash);
++}
++
++// Returns 0 when there is no usable file, and the shaders are compiled as usual.
++static GLuint shaderCacheLoad(const char* path, uint32_t attributeCount, const char** attributes) {
++    FILE* file = fopen(path, "rb");
++    if (file == nullptr) return 0;
++    uint32_t* data = (uint32_t*) safeMalloc(SHADER_CACHE_MAX);
++    size_t size = fread(data, 1, SHADER_CACHE_MAX, file);
++    fclose(file);
++    GLuint program = 0;
++    bool ok = size > 20 && size < SHADER_CACHE_MAX && data[0] == SHADER_CACHE_MAGIC && data[1] == (uint32_t) shaderHash(14695981039346656037ull, data + 2, size - 8);
++    uint32_t vertexSize = ok ? data[2] : 0, fragmentSize = ok ? data[3] : 0;
++    if (ok && vertexSize > 0 && fragmentSize > 0 && size == 16 + (size_t) vertexSize + fragmentSize) {
++        // The same steps as vitaGL's own link after compiling: attach in default order, then bind by name.
++        GLuint vertex = glCreateShader(GL_CG_VERTEX_SHADER_EXT), fragment = glCreateShader(GL_CG_FRAGMENT_SHADER_EXT);
++        glShaderBinary(1, &vertex, 0, data + 4, (GLsizei) vertexSize);
++        glShaderBinary(1, &fragment, 0, (uint8_t*) (data + 4) + vertexSize, (GLsizei) fragmentSize);
++        program = glCreateProgram();
++        glAttachShader(program, vertex);
++        glAttachShader(program, fragment);
++        repeat(attributeCount, i) glBindAttribLocation(program, i, attributes[i]);
++        glLinkProgram(program);
++        glDeleteShader(vertex);
++        glDeleteShader(fragment);
++    }
++    free(data);
++    return program;
++}
++
++static void shaderCacheSave(const char* path, GLuint vertex, GLuint fragment) {
++    uint32_t* data = (uint32_t*) safeCalloc(1, SHADER_CACHE_MAX);
++    GLsizei vertexSize = 0, fragmentSize = 0;
++    vglGetShaderBinary(vertex, SHADER_CACHE_MAX / 2, &vertexSize, data + 4);
++    vglGetShaderBinary(fragment, SHADER_CACHE_MAX / 2 - 16, &fragmentSize, (uint8_t*) (data + 4) + vertexSize);
++    if (vertexSize > 0 && fragmentSize > 0) {
++        size_t size = 16 + (size_t) vertexSize + (size_t) fragmentSize;
++        data[0] = SHADER_CACHE_MAGIC;
++        data[2] = (uint32_t) vertexSize;
++        data[3] = (uint32_t) fragmentSize;
++        data[1] = (uint32_t) shaderHash(14695981039346656037ull, data + 2, size - 8);
++        sceIoMkdir(VITA_DATA_DIR "/shader_cache", 0777);
++        FILE* file = fopen(path, "wb");
++        if (file != nullptr) {
++            fwrite(data, 1, size, file);
++            fclose(file);
++        }
++    }
++    free(data);
++}
++#endif
++
+ static bool compileProgram(GMLShader* gmlShader, const char* name, const char* vertexShaderSource, const char* fragmentShaderSource, uint32_t vertexAttributeCount, const char** vertexAttributes) {
+-    logInfo("GL: Compiling %s vertex shader\n", name);
+     bool vertexShaderOK = false;
+     bool fragmentShaderOK = false;
++    bool success = true;
++    GLuint shaderId = 0;
++#ifdef PLATFORM_VITA
++    char cachePath[256];
++    shaderCachePath(cachePath, sizeof(cachePath), vertexShaderSource, fragmentShaderSource);
++    shaderId = shaderCacheLoad(cachePath, vertexAttributeCount, vertexAttributes);
++#endif
++    if (shaderId == 0) {
++    logInfo("GL: Compiling %s vertex shader\n", name);
+ 
+     char* convertedVertexShaderSource;
+ #if defined(__EMSCRIPTEN__)
+@@ -628,10 +851,13 @@ static bool compileProgram(GMLShader* gmlShader, const char* name, const char* v
+         return false;
+     }
+ 
+-    bool success;
+-    GLuint shaderId = linkProgram(name, vertexAttributeCount, vertexAttributes, vertShaderT, fragShaderT, &success);
++    shaderId = linkProgram(name, vertexAttributeCount, vertexAttributes, vertShaderT, fragShaderT, &success);
++#ifdef PLATFORM_VITA
++    if (success) shaderCacheSave(cachePath, vertShaderT, fragShaderT);
++#endif
+     glDeleteShader(vertShaderT);
+     glDeleteShader(fragShaderT);
++    }
+     //Texture Set Stage BS has to be done bruh :(
+     int32_t samplerIndex = 0;
+     GLint uniformCount;
+@@ -801,6 +1027,9 @@ static void glInit(Renderer* renderer, DataWin* dataWin) {
+     modernGl->uTexture             = getShaderUniform(defaultShader, "uTexture",             GL_SAMPLER_2D);
+ 
+     modernGl->gmlShaders = (GMLShader *)safeCalloc(dataWin->shdr.count, sizeof(GMLShader));
++#ifdef PLATFORM_VITA
++    modernGl->swapShader = -1;
++#endif
+     logInfo("GL: %u Shaders Found\n", dataWin->shdr.count);
+ 
+     repeat(dataWin->shdr.count, i) {
+@@ -836,6 +1065,16 @@ static void glInit(Renderer* renderer, DataWin* dataWin) {
+             }
+         }
+ 
++#ifdef __ANDROID__
++        // GameMaker's shaders ask for mediump, which is a 16-bit float on phones. A palette shader that steps through a
++        // 4096 pixel texture with "i += texel_size" then never gets anywhere: an endless loop that hangs the GPU.
++        if (fragmentShaderSource && !patchedFragmentSource && strstr(fragmentShaderSource, "mediump")) {
++            patchedFragmentSource = safeStrdup(fragmentShaderSource);
++            for (char* loc = patchedFragmentSource; (loc = strstr(loc, "mediump")) != nullptr; loc += 7) memcpy(loc, "highp  ", 7);
++            fragmentShaderSource = patchedFragmentSource;
++        }
++#endif
++
+         compileProgram(
+             gmlShader,
+             shdr->name,
+@@ -845,6 +1084,41 @@ static void glInit(Renderer* renderer, DataWin* dataWin) {
+             shdr->vertexAttributes
+         );
+ 
++#ifdef PLATFORM_VITA
++        // The plain version: the original source up to GameMaker's own part, then only the texture and the vertex colour.
++        const char* marker = strstr(fragmentShaderSource, "_YY_GLSLES_ 1");
++        if (strcmp(shdr->name, "shd_pal_swapper") == 0 && gmlShader->compiled && marker != nullptr && VitaTextures_IsPaletted()) {
++            static const char body[] = "\nvarying vec2 v_vTexcoord;\nvarying vec4 v_vColour;\nvoid main()\n{\n"
++                "    gl_FragColor = texture2D(gm_BaseTexture, v_vTexcoord) * v_vColour;\n}\n";
++            size_t head = (size_t) (marker - fragmentShaderSource) + strlen("_YY_GLSLES_ 1");
++            char* fast = (char*) safeMalloc(head + sizeof(body));
++            memcpy(fast, fragmentShaderSource, head);
++            memcpy(fast + head, body, sizeof(body));
++            if (compileProgram(&modernGl->swapFast, "plain shd_pal_swapper", vertexShaderSource, fast, shdr->vertexAttributeCount, shdr->vertexAttributes)) {
++                modernGl->swapShader = (int32_t) i;
++                modernGl->swapUVsLocation = glGetUniformLocation(gmlShader->shaderId, "palette_UVs");
++                modernGl->swapTexelLocation = glGetUniformLocation(gmlShader->shaderId, "texel_size");
++                modernGl->swapIndexLocation = glGetUniformLocation(gmlShader->shaderId, "palette_index");
++            }
++            free(fast);
++            const char* limit = strstr(marker, "))) <= ");
++            if (limit != nullptr) VitaTextures_SetSwapTolerance(strtof(limit + 7, nullptr));
++            if (strstr(marker, "scanline_strength") != nullptr) { // 1.2 darkens every other row by up to 15%
++                static const char scanBody[] = "\nvarying vec2 v_vTexcoord;\nvarying vec4 v_vColour;\nuniform vec2 bs_scan;\nvoid main()\n{\n"
++                    "    vec4 c = texture2D(gm_BaseTexture, v_vTexcoord) * v_vColour;\n"
++                    "    c.rgb *= 1.0 - bs_scan.x * mod(floor(gl_FragCoord.y * bs_scan.y), 2.0);\n    gl_FragColor = c;\n}\n";
++                fast = (char*) safeMalloc(head + sizeof(scanBody));
++                memcpy(fast, fragmentShaderSource, head);
++                memcpy(fast + head, scanBody, sizeof(scanBody));
++                if (compileProgram(&modernGl->swapScan, "scanline shd_pal_swapper", vertexShaderSource, fast, shdr->vertexAttributeCount, shdr->vertexAttributes))
++                    modernGl->swapScanUniform = glGetUniformLocation(modernGl->swapScan.shaderId, "bs_scan");
++                free(fast);
++                modernGl->swapStrengthLocation = glGetUniformLocation(gmlShader->shaderId, "scanline_strength");
++                modernGl->swapScaleLocation = glGetUniformLocation(gmlShader->shaderId, "screen_scale");
++            }
++        }
++#endif
++
+         if (patchedVertexSource) free(patchedVertexSource);
+         if (patchedFragmentSource) free(patchedFragmentSource);
+ 
+@@ -898,11 +1172,7 @@ static void glInit(Renderer* renderer, DataWin* dataWin) {
+     }
+ 
+     // Allocate CPU-side vertex buffer
+-#if PLATFORM_VITA
+-    gl->vertexData = (GlVertex *)vglAllocFromScratch(MAX_QUADS * VERTICES_PER_QUAD * sizeof(GlVertex));
+-#else
+     gl->vertexData = (GlVertex *)safeMalloc(MAX_QUADS * VERTICES_PER_QUAD * sizeof(GlVertex));
+-#endif
+ 
+     modernGl->batchCount = 0;
+     modernGl->currentTextureId = 0;
+@@ -924,15 +1194,10 @@ static void glApplyCullWinding(Renderer* renderer) {
+     }
+ }
+ 
+-static void glGpuSetShader(Renderer* renderer, int32_t shaderIndex) {
++static void glSetShaderBuiltins(Renderer* renderer, GMLShader* gmlShader) {
+     GLRenderer* gl = (GLRenderer*) renderer;
+     GLModernRenderer* modernGl = (GLModernRenderer*) renderer;
+-    
+-    flushBatch(gl);
+-    GMLShader* gmlShader = &modernGl->gmlShaders[shaderIndex];
+-
+     glUseProgram(gmlShader->shaderId);
+-    glApplyCullWinding(renderer);
+     //Gotta set those built-ins! they ain't gonna set themselves
+     GLShaderUniform* gmMatricesUniform = gmlShader->gmMatrices;
+     GLShaderUniform* gmFogColourUniform = gmlShader->gmFogColour;
+@@ -960,7 +1225,21 @@ static void glGpuSetShader(Renderer* renderer, int32_t shaderIndex) {
+     if (gmAlphaRefValue != nullptr) {
+         glUniform1f(gmAlphaRefValue->location, gl->alphaTestRef);
+     }
++}
+ 
++static void glGpuSetShader(Renderer* renderer, int32_t shaderIndex) {
++    GLRenderer* gl = (GLRenderer*) renderer;
++    GLModernRenderer* modernGl = (GLModernRenderer*) renderer;
++    
++    flushBatch(gl);
++    glApplyCullWinding(renderer);
++#ifdef PLATFORM_VITA
++    if (shaderIndex == modernGl->swapShader) {
++        glSetShaderBuiltins(renderer, &modernGl->swapFast);
++        if (modernGl->swapScan.compiled) glSetShaderBuiltins(renderer, &modernGl->swapScan);
++    }
++#endif
++    glSetShaderBuiltins(renderer, &modernGl->gmlShaders[shaderIndex]);
+     renderer->currentShader = shaderIndex;
+ }
+ 
+@@ -1191,6 +1470,22 @@ static void glEndFrameEnd(Renderer* renderer) {
+     }
+     int32_t appId = gl->base.runner->applicationSurfaceId;
+ 
++    // The game leaves its palette shader selected. The finished frame is already recoloured, and doing that twice
++    // breaks the inverted palettes, so the frame is copied to the screen without a shader.
++    int32_t leftShader = renderer->currentShader;
++    if (leftShader != -1) glGpuResetShader(renderer);
++
++#ifdef PLATFORM_VITA
++    if (gl->gameW * gl->windowH == gl->gameH * gl->windowW) { // fills the screen: vitaGL's blit has the cheapest shader
++        glDisable(GL_SCISSOR_TEST);
++        glDisable(GL_BLEND);
++        glBindFramebuffer(GL_FRAMEBUFFER, modernGl->hostFramebuffer);
++        glViewport(0, 0, gl->windowW, gl->windowH);
++        GLCommon_beginLetterboxBlit(gl->surfaces[appId], modernGl->hostFramebuffer);
++        GLCommon_endLetterboxBlit(gl->surfaceWidth[appId], gl->surfaceHeight[appId], gl->gameW, gl->gameH, gl->windowW, gl->windowH, modernGl->hostFramebuffer);
++        glEnable(GL_BLEND);
++    } else
++#endif
+     if (modernGl->isGL3) {
+         GLCommon_beginLetterboxBlit(gl->surfaces[appId], modernGl->hostFramebuffer);
+         GLCommon_endLetterboxBlit(gl->surfaceWidth[appId], gl->surfaceHeight[appId], gl->gameW, gl->gameH, gl->windowW, gl->windowH, modernGl->hostFramebuffer);
+@@ -1218,6 +1513,7 @@ static void glEndFrameEnd(Renderer* renderer) {
+         glEnable(GL_BLEND);
+         if (scissorWasEnabled) glEnable(GL_SCISSOR_TEST);
+     }
++    if (leftShader != -1) glGpuSetShader(renderer, leftShader);
+ }
+ 
+ static void glRendererFlush(Renderer* renderer) {
+@@ -1240,12 +1536,15 @@ static void glClearScreen(Renderer* renderer, uint32_t color, float alpha) {
+     glClearDepthBuffer(renderer, 1.0f);
+ }
+ 
++static bool loadAddedPage(GLRenderer* gl, uint32_t pageId);
++
+ // Lazily decodes and uploads a TXTR page on first access.
+ // Returns true if the texture is ready, false if it failed to decode.
+ bool GLRenderer_ensureTextureLoaded(GLRenderer* gl, uint32_t pageId) {
+     if (gl->textureLoaded[pageId]) return (gl->textureWidths[pageId] != 0);
+ 
+     gl->textureLoaded[pageId] = true;
++    if (pageId >= gl->originalTexturePageCount) return loadAddedPage(gl, pageId);
+ 
+ #if defined(PLATFORM_VITA)
+     if (VitaTextures_Active()) {
+@@ -1292,6 +1591,10 @@ bool GLRenderer_ensureTextureLoaded(GLRenderer* gl, uint32_t pageId) {
+     glBindTexture(GL_TEXTURE_2D, gl->glTextures[pageId]);
+     glTexImage2D(GL_TEXTURE_2D, 0, gl->textureFormat, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+ 
++#ifndef PLATFORM_VITA
++    if ((getenv("BS_OVERDRAW") != nullptr || getenv("BS_OPAQUE") != nullptr) && pageId < 64) overdrawPixels[pageId] = pixels;
++    else
++#endif
+     free(pixels);
+ 
+     bool isPOT = (w & (w - 1)) == 0 && (h & (h - 1)) == 0;
+@@ -1320,6 +1623,65 @@ static bool resolveSpriteTexture(GLRenderer* gl, int32_t tpagIndex, TexturePageI
+     return true;
+ }
+ 
++// True when the texture page has no see-through pixel in this rectangle. Results are remembered.
++static bool pageRectOpaque(GLRenderer* gl, int32_t page, float u0, float v0, float u1, float v1) {
++    float w = (float) gl->textureWidths[page], h = (float) gl->textureHeights[page];
++    uint32_t x0 = (uint32_t) (fminf(u0, u1) * w + 0.5f), x1 = (uint32_t) (fmaxf(u0, u1) * w + 0.5f);
++    uint32_t y0 = (uint32_t) (fminf(v0, v1) * h + 0.5f), y1 = (uint32_t) (fmaxf(v0, v1) * h + 0.5f);
++    if (x1 <= x0 || y1 <= y0 || x1 > (uint32_t) w || y1 > (uint32_t) h) return false;
++#ifndef PLATFORM_VITA
++    if (page >= 64 || overdrawPixels[page] == nullptr) return false;
++#endif
++    typedef struct { uint16_t page, x0, y0, x1, y1; bool used, opaque; } Known;
++    // The games have about 3400 large pictures. Looking at one takes up to 90 ms on the Vita, so two pictures that are
++    // drawn in the same frame must never push each other out: a taken place sends the newcomer to the next one.
++    static Known known[8192];
++    uint32_t hash = 2166136261u;
++    const uint32_t parts[5] = { (uint32_t) page, x0, y0, x1, y1 };
++    repeat(5, i) hash = (hash ^ parts[i]) * 16777619u;
++    uint32_t slot = (hash ^ (hash >> 15)) % 8192;
++    Known* k = nullptr;
++    repeat(32, i) {
++        k = &known[(slot + i) % 8192];
++        if (!k->used) break;
++        if (k->page == page && k->x0 == x0 && k->y0 == y0 && k->x1 == x1 && k->y1 == y1) return k->opaque;
++        k = nullptr;
++    }
++    static uint32_t replaced = 0;
++    if (k == nullptr) k = &known[(slot + replaced++ % 32) % 8192];
++    bool opaque = true;
++    for (uint32_t y = y0; opaque && y < y1; y++) for (uint32_t x = x0; x < x1; x++) {
++#ifdef PLATFORM_VITA
++        uint8_t alpha = VitaTextures_PageAlpha(page, x, y);
++#else
++        uint8_t alpha = overdrawPixels[page][((size_t) y * gl->textureWidths[page] + x) * 4 + 3];
++#endif
++        if (alpha != 255) { opaque = false; break; }
++    }
++    *k = (Known) { (uint16_t) page, (uint16_t) x0, (uint16_t) y0, (uint16_t) x1, (uint16_t) y1, true, opaque };
++    return opaque;
++}
++
++// Large rectangles without any see-through pixel. Smaller ones are not worth a draw call of their own.
++static bool quadIsOpaque(GLRenderer* gl, GLuint texId, float x0, float y0, float x1, float y1, float x2, float y2, float u0, float v0, float u1, float v1) {
++#ifdef PLATFORM_VITA
++    if (!VitaTextures_IsPaletted()) return false;
++#else
++    static int enabled = -1;
++    if (enabled == -1) enabled = getenv("BS_OPAQUE") != nullptr;
++    if (!enabled) return false;
++#endif
++    if (gl->alphaTestEnable || gl->base.texFilter || y0 != y1 || x1 != x2) return false;
++    if (fabsf((x1 - x0) * (y2 - y1)) < 12000.0f) return false;
++    if (gl->base.currentShader != -1) {
++        const char* shader = gl->base.dataWin->shdr.shaders[gl->base.currentShader].name;
++        if (shader == nullptr || strcmp(shader, "shd_pal_swapper") != 0) return false;
++    }
++    if (texId == gl->whiteTexture) return true;
++    repeat(gl->originalTexturePageCount, page) if (gl->glTextures[page] == texId) return pageRectOpaque(gl, (int32_t) page, u0, v0, u1, v1);
++    return false;
++}
++
+ // Emits a single textured quad into the batch given 4 final screen-space corners (TL, TR, BR, BL), 4 UVs forming a rect (u0,v0)-(u1,v1), and a flat color/alpha.
+ // Handles texture rebinding and batch flushing.
+ static void emitTexturedQuad(
+@@ -1334,10 +1696,16 @@ static void emitTexturedQuad(
+ ) {
+     GLModernRenderer* modernGl = (GLModernRenderer*) gl;
+ 
++    uint8_t ca = floatToUnormByte(alpha);
++    bool normalBlend = gl->blendEnable && gl->currentBlendMode == bm_normal;
++    if (ca == 0 && normalBlend) return; // changes nothing
++    bool opaque = ca == 255 && normalBlend && quadIsOpaque(gl, texId, x0, y0, x1, y1, x2, y2, u0, v0, u1, v1);
++    if (opaque) flushBatch(gl);
++
+     flushIfNeededAndSetActiveState(gl, BATCHTYPE_QUAD, texId);
++    modernGl->batchOpaque = opaque;
+ 
+     GlVertex* verts = gl->vertexData + modernGl->batchCount * VERTICES_PER_QUAD;
+-    uint8_t ca = floatToUnormByte(alpha);
+ 
+     verts[0].x = x0; verts[0].y = y0; verts[0].u = u0; verts[0].v = v0; verts[0].r = r0; verts[0].g = g0; verts[0].b = b0; verts[0].a = ca;
+     for (int i = 0; i < 4; i++) verts[i].z = gl->base.drawDepth;
+@@ -2338,13 +2706,21 @@ static void drawText(
+     // Count lines, treating \r\n and \n\r as single breaks
+     int32_t lineCount = TextUtils_countLines(text, textLen);
+ 
+-    float lineStride = (0.0f > lineSeparation) ? TextUtils_lineStride(font) : (lineSeparation / (font->scaleY != 0.0f ? font->scaleY : 1.0f));
++    // Newer runners (read from GR_Text_Draw in a 2023.6 game) count the last line with the full font height,
++    // take any separation below 1 as the default, and align in whole pixels.
++    bool newAlign = dw != nullptr && DataWin_isVersionAtLeast(dw, 2022, 9, 0, 0);
++    float lineStride = (0.0f > lineSeparation || (newAlign && 1.0f > lineSeparation)) ? TextUtils_lineStride(font) : (lineSeparation / (font->scaleY != 0.0f ? font->scaleY : 1.0f));
+ 
+     // Vertical alignment offset
+     float totalHeight = (float) lineCount * lineStride;
+     float valignOffset = 0;
+     if (renderer->drawValign == 1) valignOffset = -totalHeight / 2.0f;
+     else if (renderer->drawValign == 2) valignOffset = -totalHeight;
++    if (newAlign) {
++        float last = TextUtils_lineStride(font), others = (float) (lineCount - 1) * lineStride;
++        if (renderer->drawValign == 1) valignOffset = -truncf(last / 2.0f) - truncf(others / 2.0f);
++        else if (renderer->drawValign == 2) valignOffset = -last - others;
++    }
+ 
+     // Build transform matrix
+     float angleRad = -angleDeg * ((float) M_PI / 180.0f);
+@@ -2372,7 +2748,7 @@ static void drawText(
+         // Horizontal alignment offset for this line
+         float lineWidth = TextUtils_measureLineWidth(font, text + lineStart, lineLen);
+         float halignOffset = 0;
+-        if (renderer->drawHalign == 1) halignOffset = -lineWidth / 2.0f;
++        if (renderer->drawHalign == 1) halignOffset = newAlign ? -truncf(lineWidth / 2.0f) : -lineWidth / 2.0f;
+         else if (renderer->drawHalign == 2) halignOffset = -lineWidth;
+ 
+         float cursorX = halignOffset;
+@@ -2564,6 +2940,9 @@ static uint32_t findOrAllocTexturePageSlot(GLRenderer* gl) {
+     gl->textureWidths = (int32_t *)safeRealloc(gl->textureWidths, gl->textureCount * sizeof(int32_t));
+     gl->textureHeights = (int32_t *)safeRealloc(gl->textureHeights, gl->textureCount * sizeof(int32_t));
+     gl->textureLoaded = (bool *)safeRealloc(gl->textureLoaded, gl->textureCount * sizeof(bool));
++    uint32_t added = gl->textureCount - gl->originalTexturePageCount;
++    gl->addedPages = (AddedPage *)safeRealloc(gl->addedPages, added * sizeof(AddedPage));
++    memset(&gl->addedPages[added - 1], 0, sizeof(AddedPage));
+     gl->glTextures[newPageId] = 0;
+     gl->textureWidths[newPageId] = 0;
+     gl->textureHeights[newPageId] = 0;
+@@ -2984,6 +3363,111 @@ static void glDrawSurfaceTiled(Renderer* renderer, int32_t surfaceID, float x, f
+     );
+ }
+ 
++// Pages of sprite_add pictures: the file is read when the picture is first drawn.
++static bool loadAddedPage(GLRenderer* gl, uint32_t pageId) {
++    AddedPage* added = &gl->addedPages[pageId - gl->originalTexturePageCount];
++    if (added->path == nullptr) return false;
++    FileSystem* fs = gl->base.runner->fileSystem;
++    uint8_t* file = nullptr;
++    int32_t size = 0;
++    int w = 0, h = 0;
++    uint8_t* pixels = nullptr;
++    if (fs->vtable->readFileBinary(fs, added->path, &file, &size)) pixels = ImageDecoder_decodeToRgba(file, (size_t) size, false, &w, &h);
++    free(file);
++    if (pixels == nullptr) {
++        logWarn("GL: Could not load the picture %s\n", added->path);
++        return false;
++    }
++    if (added->removeBack) { // the colour of the bottom left pixel becomes see-through
++        uint32_t back, clear = 0;
++        size_t count = (size_t) w * h;
++        memcpy(&back, pixels + (count - w) * 4, 4);
++        for (size_t i = 0; i < count; i++) if (memcmp(pixels + i * 4, &back, 4) == 0) memcpy(pixels + i * 4, &clear, 4);
++    }
++    glBindTexture(GL_TEXTURE_2D, gl->glTextures[pageId]);
++    bool uploaded = false;
++#ifdef PLATFORM_VITA
++    uploaded = VitaTextures_IsPaletted() && VitaTextures_LoadPixels((int) pageId, pixels, w, h);
++#endif
++    if (!uploaded) glTexImage2D(GL_TEXTURE_2D, 0, gl->textureFormat, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++    free(pixels);
++    GLCommon_applyTexFilter(gl->base.texFilter);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    gl->textureWidths[pageId] = w;
++    gl->textureHeights[pageId] = h;
++    logInfo("GL: Loaded picture %s (%dx%d)\n", added->path, w, h);
++    return true;
++}
++
++static uint32_t readBE32(const uint8_t* p) { return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3]; }
++
++static int32_t glAddSprite(Renderer* renderer, const char* path, int32_t frames, bool removeback, int32_t xorig, int32_t yorig) {
++    GLRenderer* gl = (GLRenderer*) renderer;
++    DataWin* dw = renderer->dataWin;
++    FileSystem* fs = renderer->runner->fileSystem;
++    if (frames < 1) frames = 1;
++
++    char* resolved = fs->vtable->resolvePath(fs, path);
++    // The game adds an event's picture again each time the event comes up, and never deletes it.
++    for (uint32_t i = 0; gl->textureCount - gl->originalTexturePageCount > i; i++) {
++        AddedPage* a = &gl->addedPages[i];
++        if (a->path != nullptr && strcmp(a->path, resolved) == 0 && a->frames == frames && a->removeBack == removeback && a->xorig == xorig && a->yorig == yorig) {
++            free(resolved);
++            return a->spriteIndex;
++        }
++    }
++
++    uint8_t header[24];
++    int32_t got = 0;
++    void* file = fs->vtable->binaryOpen(fs, resolved, GML_FILE_BIN_READ);
++    if (file != nullptr) {
++        got = fs->vtable->binaryRead(fs, file, header, sizeof(header));
++        fs->vtable->binaryClose(fs, file);
++    }
++    uint32_t w = 0, h = 0;
++    if (got == sizeof(header) && memcmp(header, "\x89PNG\r\n\x1a\n", 8) == 0) {
++        w = readBE32(header + 16);
++        h = readBE32(header + 20);
++    }
++    if (w == 0 || h == 0 || w > 4096 || h > 4096 || w / (uint32_t) frames == 0) {
++        logWarn("GL: sprite_add: %s %s\n", resolved, file == nullptr ? "was not found" : "is not a usable PNG picture");
++        free(resolved);
++        return -1;
++    }
++
++    uint32_t pageId = findOrAllocTexturePageSlot(gl);
++    glGenTextures(1, &gl->glTextures[pageId]);
++    gl->textureWidths[pageId] = gl->textureHeights[pageId] = 0;
++    gl->textureLoaded[pageId] = false;
++
++    uint32_t spriteIndex = DataWin_allocSpriteSlot(dw, gl->originalSpriteCount);
++    Sprite* sprite = &dw->sprt.sprites[spriteIndex];
++    uint32_t frameWidth = w / (uint32_t) frames;
++    sprite->width = frameWidth;
++    sprite->height = h;
++    sprite->marginRight = (int32_t) frameWidth - 1;
++    sprite->marginBottom = (int32_t) h - 1;
++    sprite->originX = xorig;
++    sprite->originY = yorig;
++    sprite->gms2PlaybackSpeed = 1.0f;
++    sprite->gms2PlaybackSpeedType = true; // frames per game frame
++    sprite->textureCount = (uint32_t) frames;
++    sprite->tpagIndices = (int32_t *)safeMalloc((size_t) frames * sizeof(int32_t));
++    repeat(frames, i) {
++        uint32_t tpagIndex = findOrAllocTpagSlot(dw, gl->originalTpagCount);
++        TexturePageItem* tpag = &dw->tpag.items[tpagIndex];
++        tpag->sourceX = (uint16_t) (i * frameWidth);
++        tpag->sourceY = tpag->targetX = tpag->targetY = 0;
++        tpag->sourceWidth = tpag->targetWidth = tpag->boundingWidth = (uint16_t) frameWidth;
++        tpag->sourceHeight = tpag->targetHeight = tpag->boundingHeight = (uint16_t) h;
++        tpag->texturePageId = (int16_t) pageId;
++        sprite->tpagIndices[i] = (int32_t) tpagIndex;
++    }
++    gl->addedPages[pageId - gl->originalTexturePageCount] = (AddedPage) { resolved, removeback, frames, xorig, yorig, (int32_t) spriteIndex };
++    return (int32_t) spriteIndex;
++}
++
+ static int32_t glCreateSpriteFromSurface(Renderer* renderer, int32_t surfaceID, int32_t x, int32_t y, int32_t w, int32_t h, bool removeback, bool smooth, int32_t xorig, int32_t yorig) {
+     // TODO: implement these
+     (void)smooth;
+@@ -3077,6 +3561,12 @@ static void glDeleteSprite(Renderer* renderer, int32_t spriteIndex) {
+             TexturePageItem* tpag = &dw->tpag.items[tpagIdx];
+             int16_t pageId = tpag->texturePageId;
+             if (pageId >= 0 && gl->textureCount > (uint32_t) pageId) {
++                AddedPage* added = &gl->addedPages[pageId - gl->originalTexturePageCount];
++                free(added->path);
++                added->path = nullptr;
++#ifdef PLATFORM_VITA
++                VitaTextures_ForgetPage(pageId);
++#endif
+                 glDeleteTextures(1, &gl->glTextures[pageId]);
+                 gl->glTextures[pageId] = 0;
+             }
+@@ -3258,6 +3748,20 @@ static void glShaderSetUniformF(Renderer* renderer, int32_t handle, int32_t coun
+     if (handle == -1 || renderer->currentShader == -1) return;
+ 
+     GMLShader* shader = &modernGl->gmlShaders[renderer->currentShader];
++#ifdef PLATFORM_VITA
++    if (renderer->currentShader == modernGl->swapShader) {
++        float given[4] = {value1, value2, value3, value4};
++        if (modernGl->swapScan.compiled && handle == modernGl->swapStrengthLocation) modernGl->swapStrength = value1;
++        if (modernGl->swapScan.compiled && handle == modernGl->swapScaleLocation) modernGl->swapScale = value1;
++        float* known = handle == modernGl->swapUVsLocation ? modernGl->swapUVs : handle == modernGl->swapTexelLocation ? modernGl->swapTexel
++            : handle == modernGl->swapIndexLocation ? &modernGl->swapIndex : nullptr;
++        size_t size = (known == modernGl->swapUVs ? 4 : known == modernGl->swapTexel ? 2 : 1) * sizeof(float);
++        if (known != nullptr && memcmp(known, given, size) != 0) {
++            memcpy(known, given, size);
++            modernGl->swapDirty = true;
++        }
++    }
++#endif
+     GLenum type = glShaderGetUniformTypeByLocation(shader, handle);
+ 
+     switch (type) {
+@@ -3404,6 +3908,12 @@ static void glTextureSetStage(Renderer* renderer, int32_t slot, uint32_t texHand
+         logWarn("GL: Texture Stage Higher Than Max\n");
+         return;
+     }
++#ifdef PLATFORM_VITA
++    if (slot > 0 && renderer->currentShader != -1 && renderer->currentShader == modernGl->swapShader && modernGl->swapTexture != texID) {
++        modernGl->swapTexture = texID;
++        modernGl->swapDirty = true;
++    }
++#endif
+     glActiveTexture(GL_TEXTURE0 + slot);
+     glBindTexture(GL_TEXTURE_2D, texID);
+     glActiveTexture(GL_TEXTURE1);
+@@ -3552,6 +4062,7 @@ Renderer* GLRenderer_create(void) {
+     glVtable.clearScreen = glClearScreen;
+     glVtable.createSpriteFromSurface = glCreateSpriteFromSurface;
+     glVtable.deleteSprite = glDeleteSprite;
++    glVtable.addSprite = glAddSprite;
+     glVtable.gpuGetBlendFactors = glGpuGetBlendFactors;
+     glVtable.gpuGetBlendMode = glGpuGetBlendMode;
+     glVtable.gpuSetBlendMode = glGpuSetBlendMode;
+diff --git a/src/gl/gl_renderer.h b/src/gl/gl_renderer.h
+index 49831f9..7cbd8b9 100644
+--- a/src/gl/gl_renderer.h
++++ b/src/gl/gl_renderer.h
+@@ -63,6 +63,7 @@ typedef struct GLModernRenderer {
+     GlVertex* primitiveVertices;
+     size_t primitiveVertexCapacity;
+     bool primitiveLocalUV, batchLocalUV;
++    bool batchOpaque; // drawn without blending, so a tile-based GPU can skip whatever it covers
+     float primitiveUVRect[4], batchUVRect[4];
+     bool depthTest, depthWrite, cull;
+     GLenum frontFace;
+@@ -74,6 +75,22 @@ typedef struct GLModernRenderer {
+     bool isGL3; // TRUE if running on OpenGL (ES) 3.x+
+     bool isGLES;  // TRUE if running on OpenGL ES (GLES)
+ 
++#ifdef PLATFORM_VITA
++    // shd_pal_swapper compares every pixel with every palette colour, which is far too slow for the Vita's GPU. The pages
++    // are paletted there, so the colours are replaced in the pages' palettes and a plain shader draws them instead.
++    int32_t swapShader; // index of shd_pal_swapper, or -1
++    GMLShader swapFast, swapScan; // swapScan also draws the 1.2 scanlines, when they are on
++    GLint swapScanUniform, swapStrengthLocation, swapScaleLocation;
++    float swapStrength, swapScale;
++    GLint swapUVsLocation, swapTexelLocation, swapIndexLocation;
++    float swapUVs[4], swapTexel[2], swapIndex;
++    GLuint swapTexture;
++    bool swapDirty;
++    uint32_t swapKey, swapCount, swapFrom[64], swapTo[64]; // swapKey 0 = not usable
++    GLuint swapWhite;
++    uint32_t swapWhiteKey;
++#endif
++
+     // Cached default shader uniforms
+     GLShaderUniform* uWorldViewProjection;
+     GLShaderUniform* uWorldView;
+diff --git a/src/gl_common/gl_common.c b/src/gl_common/gl_common.c
+index 0ad4e97..f78cda8 100644
+--- a/src/gl_common/gl_common.c
++++ b/src/gl_common/gl_common.c
+@@ -114,6 +114,7 @@ void GLCommon_destroy(Renderer* renderer) {
+ 
+     glDeleteTextures(1, &gl->whiteTexture);
+     glDeleteTextures((GLsizei) gl->textureCount, gl->glTextures);
++    uint32_t addedCount = gl->textureCount - gl->originalTexturePageCount;
+     gl->textureCount = 0;
+     
+     for (uint32_t i = 0; gl->surfaceCount > i; i++) {
+@@ -131,10 +132,10 @@ void GLCommon_destroy(Renderer* renderer) {
+     free(gl->textureWidths);
+     free(gl->textureHeights);
+     free(gl->textureLoaded);
++    if (gl->addedPages != nullptr) for (uint32_t i = 0; addedCount > i; i++) free(gl->addedPages[i].path);
++    free(gl->addedPages);
+ 
+-#ifndef PLATFORM_VITA
+     free(gl->vertexData);
+-#endif
+ 
+     free(gl);
+ }
+@@ -300,6 +301,13 @@ void GLCommon_computeLetterbox(int32_t gameW, int32_t gameH, int32_t windowW, in
+     *outEndY = startY + effH;
+ }
+ 
++// The Vita frame is twice the screen size, so linear filtering averages each 2x2 block.
++#ifdef PLATFORM_VITA
++#define PRESENT_FILTER GL_LINEAR
++#else
++#define PRESENT_FILTER GL_NEAREST
++#endif
++
+ void GLCommon_beginLetterboxBlit(GLuint fbo, GLuint hostFbo) {
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, hostFbo);
+@@ -315,7 +323,7 @@ void GLCommon_endLetterboxBlit(int32_t fboWidth, int32_t fboHeight, int32_t game
+     sy = windowH - sy;
+ #endif
+ 
+-    glBlitFramebuffer(0, 0, fboWidth, fboHeight, sx, ey, ex, sy, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++    glBlitFramebuffer(0, 0, fboWidth, fboHeight, sx, ey, ex, sy, GL_COLOR_BUFFER_BIT, PRESENT_FILTER);
+     glBindFramebuffer(GL_FRAMEBUFFER, hostFbo);
+ }
+ 
+diff --git a/src/gl_common/gl_common.h b/src/gl_common/gl_common.h
+index bc4aec6..368328a 100644
+--- a/src/gl_common/gl_common.h
++++ b/src/gl_common/gl_common.h
+@@ -157,6 +157,13 @@ enum GlMode {
+     GL_MODE_MODERN = 1
+ };
+ 
++// A picture file added with sprite_add. path is nullptr for other pages made while the game runs.
++typedef struct {
++    char* path;
++    bool removeBack;
++    int32_t frames, xorig, yorig, spriteIndex;
++} AddedPage;
++
+ struct GLRenderer {
+     Renderer base; // Must be first field for struct embedding
+     enum GlMode glMode;
+@@ -171,6 +178,7 @@ struct GLRenderer {
+     int32_t* textureHeights;
+     bool* textureLoaded;      // lazy loading: true once PNG decoded and uploaded
+     uint32_t textureCount;
++    AddedPage* addedPages;    // one per page after originalTexturePageCount
+ 
+     GLuint whiteTexture; // 1x1 white pixel for drawing primitives (rectangles, lines, etc.)
+ 
+diff --git a/src/ini.c b/src/ini.c
+index b2ad2eb..48fefbc 100644
+--- a/src/ini.c
++++ b/src/ini.c
+@@ -62,6 +62,10 @@ static const char* skipWhitespace(const char* p) {
+ static char* normalizeValue(char* value) {
+     TextUtils_trimTrailingWhitespace(value);
+     size_t length = strlen(value);
++    if (length >= 2 && value[0] == '"' && value[length - 1] != '"') { // text after the closing quote
++        char* last = strrchr(value + 1, '"');
++        if (last != nullptr) length = (size_t) (last - value) + 1;
++    }
+     if (length >= 2 && value[0] == '"' && value[length - 1] == '"') {
+         value[length - 1] = '\0';
+         return safeStrdup(value + 1);
+@@ -83,6 +87,7 @@ IniFile* Ini_parse(const char* text) {
+     IniSection* currentSection = nullptr;
+ 
+     char* line = data;
++    if (strncmp(line, "\xEF\xBB\xBF", 3) == 0) line += 3; // UTF-8 byte order mark
+     while (line != nullptr) {
+         // Find end of line
+         char* eol = strchr(line, '\n');
+diff --git a/src/loop.c b/src/loop.c
+index 08a21f0..b063b98 100644
+--- a/src/loop.c
++++ b/src/loop.c
+@@ -1,6 +1,7 @@
+ #include <ctype.h>
+ 
+ #include "data_win.h"
++#include "trophies.h"
+ #include "vm.h"
+ #include "loop.h"
+ 
+@@ -347,6 +348,9 @@ static void writeFramebufferAsPng(GLuint fbo, int width, int height, const char*
+         return;
+     }
+ 
++#ifdef PLATFORM_VITA
++    if (fbo == 0) glReadBuffer(GL_BACK); // vitaGL reads the frame on display by default
++#endif
+     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+ 
+     if (forceOpaque) {
+@@ -366,6 +370,63 @@ static void writeFramebufferAsPng(GLuint fbo, int width, int height, const char*
+     logInfo("%s: %s (%dx%d)\n", logPrefix, filename, width, height);
+ }
+ 
++// Surface 1: rectangle. 2: the same with a scissor. 3: sprite from a texture page. 4: rectangle from plain client memory.
++// 5: triangles without indices. 6: the application surface. 7: sprite with the palette shader (shader 0). Each on grey.
++static void diagnoseDrawing(Runner* runner, Renderer* renderer) {
++    GLRenderer* gl = (GLRenderer*) renderer;
++    GLModernRenderer* modern = (GLModernRenderer*) renderer;
++    int32_t sprite = -1;
++    repeat(renderer->dataWin->sprt.count, i) {
++        Sprite* sp = &renderer->dataWin->sprt.sprites[i];
++        if (sp->textureCount == 0 || sp->width < 100 || sp->width > 180 || sp->height > 180) continue;
++        sprite = i;
++        break;
++    }
++    int32_t savedShader = renderer->currentShader;
++    logInfo("DIAG '%s' error %x sprite %s shader before %d scissor %d depth %d cull %d blend %d\n", (const char*) glGetString(GL_VERSION), glGetError(),
++        renderer->dataWin->sprt.sprites[sprite].name, savedShader, glIsEnabled(GL_SCISSOR_TEST), glIsEnabled(GL_DEPTH_TEST), glIsEnabled(GL_CULL_FACE), glIsEnabled(GL_BLEND));
++    logInfo("DIAG attributes %d %d %d uniforms %d %d %d %d\n", glGetAttribLocation(modern->defaultShaderProgram->shaderId, "aPos"),
++        glGetAttribLocation(modern->defaultShaderProgram->shaderId, "aColor"), glGetAttribLocation(modern->defaultShaderProgram->shaderId, "aTexCoord"),
++        modern->uWorldViewProjection->location, modern->uTexture->location, modern->uAlphaTestEnabled->location, modern->uFogColor->location);
++    for (int test = 1; test <= 7; test++) {
++        int32_t id = renderer->vtable->createSurface(renderer, 200, 200);
++        renderer->currentShader = -1;
++        renderer->vtable->setRenderTarget(renderer, id, false);
++        glClearColor(0.5f, 0.5f, 0.5f, 1);
++        glClear(GL_COLOR_BUFFER_BIT);
++        if (test == 2) { glEnable(GL_SCISSOR_TEST); glScissor(0, 0, 200, 100); }
++        if (test <= 2) renderer->vtable->drawRectangle(renderer, 50, 20, 150, 180, 0x0000FF, 1.0f, false);
++        if (test == 3) renderer->vtable->drawSprite(renderer, renderer->dataWin->sprt.sprites[sprite].tpagIndices[0], 10, 10, 0, 0, 1, 1, 0, 0xFFFFFF, 1.0f);
++        if (test == 4 || test == 5) {
++            static GlVertex v[6];
++            const float xs[6] = {50, 150, 150, 150, 50, 50}, ys[6] = {20, 20, 180, 180, 180, 20};
++            memset(v, 0, sizeof(v));
++            repeat(6, k) { v[k].x = xs[k]; v[k].y = ys[k]; v[k].g = 255; v[k].a = 255; }
++            glActiveTexture(GL_TEXTURE1);
++            glBindTexture(GL_TEXTURE_2D, gl->whiteTexture);
++            glBindVertexArray(test == 4 ? 0 : modern->vao);
++            glBindBuffer(GL_ARRAY_BUFFER, test == 4 ? 0 : modern->vbo);
++            if (test == 4) {
++                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlVertex), &v[0].x); glEnableVertexAttribArray(0);
++                glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GlVertex), &v[0].r); glEnableVertexAttribArray(1);
++                glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(GlVertex), &v[0].u); glEnableVertexAttribArray(2);
++            } else glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STREAM_DRAW);
++            glDrawArrays(GL_TRIANGLES, 0, 6);
++            glBindVertexArray(modern->vao);
++        }
++        if (test == 6) renderer->vtable->drawSurface(renderer, runner->applicationSurfaceId, 0, 0, 1920, 1088, 4, 40, 0.1f, 0.1f, 0, 0xFFFFFF, 1.0f);
++        if (test == 7) {
++            renderer->vtable->gpuSetShader(renderer, 0);
++            renderer->vtable->drawSprite(renderer, renderer->dataWin->sprt.sprites[sprite].tpagIndices[0], 10, 10, 0, 0, 1, 1, 0, 0xFFFFFF, 1.0f);
++        }
++        renderer->vtable->flush(renderer);
++        glDisable(GL_SCISSOR_TEST);
++        logInfo("DIAG test %d surface %d error %x\n", test, id, glGetError());
++        renderer->vtable->gpuResetShader(renderer);
++    }
++    glBindFramebuffer(GL_FRAMEBUFFER, *hostFramebuffer);
++}
++
+ static void captureScreenshot(GLuint fbo, const char* filenamePattern, int frameNumber, int width, int height, bool flipY) {
+     if (filenamePattern == nullptr) {
+         logWarn("Screenshot capture requested without a filename pattern\n");
+@@ -515,6 +576,110 @@ static void PreProcessedStuff_free(void) {
+ }
+ 
+ // ===[ MAIN ]===
++
++// Scripted input for unattended tests. BS_INPUT_SCRIPT names a text file with lines
++//   <frame> click|rclick|move <x> <y>   (x, y are 0..1 fractions of the window)
++//   <frame> key <gml key code>
++//   <frame> stick <x> <y>          (left stick of gamepad 0, -1..1, until the next stick line)
++// Presses are held for 3 frames.
++typedef struct { int frame; char kind[8]; double x, y; } ScriptedInput;
++static ScriptedInput scriptedInput[2048];
++static int scriptedInputCount = -1;
++static bool scriptedMouse = false;
++static double scriptedX, scriptedY;
++
++#ifdef PLATFORM_VITA
++void platformSetMousePos(double x, double y);
++#else
++static bool mouseMoved = false; // the game moved the mouse; holds until the real one moves
++static double movedX, movedY, movedFromX, movedFromY;
++#endif
++
++void Loop_getMousePos(double* x, double* y) {
++    if (scriptedMouse) {
++        int32_t w, h;
++        platformGetScaledWindowSize(&w, &h);
++        *x = scriptedX * w;
++        *y = scriptedY * h;
++        return;
++    }
++    platformGetMousePos(x, y);
++#ifndef PLATFORM_VITA
++    if (mouseMoved && *x == movedFromX && *y == movedFromY) {
++        *x = movedX;
++        *y = movedY;
++    } else mouseMoved = false;
++#endif
++}
++
++void Loop_setMousePos(double x, double y) {
++#ifndef PLATFORM_VITA // a line takes about 18 ms to write there
++    if (getenv("BS_INPUT_SCRIPT") != nullptr) logInfo("MOUSE %.0f %.0f\n", x, y);
++#endif
++    if (scriptedMouse) {
++        int32_t w, h;
++        platformGetScaledWindowSize(&w, &h);
++        scriptedX = x / w;
++        scriptedY = y / h;
++        return;
++    }
++#ifdef PLATFORM_VITA
++    platformSetMousePos(x, y);
++#else
++    platformGetMousePos(&movedFromX, &movedFromY);
++    movedX = x;
++    movedY = y;
++    mouseMoved = true;
++#endif
++}
++
++static void applyScriptedInput(Runner* runner, int frame) {
++    static double stickX = 0, stickY = 0;
++    static bool stickUsed = false;
++    if (scriptedInputCount < 0) {
++        scriptedInputCount = 0;
++        const char* path = getenv("BS_INPUT_SCRIPT");
++        FILE* f = path != nullptr ? fopen(path, "r") : nullptr;
++        if (f == nullptr) return;
++        char line[128];
++        while (scriptedInputCount < 2048 && fgets(line, sizeof line, f)) {
++            ScriptedInput* e = &scriptedInput[scriptedInputCount];
++            e->x = e->y = 0;
++            if (sscanf(line, "%d %7s %lf %lf", &e->frame, e->kind, &e->x, &e->y) >= 3) scriptedInputCount++;
++        }
++        fclose(f);
++    }
++    for (int i = 0; i < scriptedInputCount; i++) {
++        ScriptedInput* e = &scriptedInput[i];
++        if (strcmp(e->kind, "stick") == 0) {
++            if (frame == e->frame) { stickUsed = true; stickX = e->x; stickY = e->y; }
++            continue;
++        }
++        bool isKey = strcmp(e->kind, "key") == 0;
++        if (!isKey && frame == e->frame - 5) { scriptedMouse = true; scriptedX = e->x; scriptedY = e->y; }
++        if (strcmp(e->kind, "move") == 0) continue;
++        int button = e->kind[0] == 'r' ? GML_MB_RIGHT : GML_MB_LEFT;
++        if (frame == e->frame) {
++            if (isKey) RunnerKeyboard_onKeyDown(runner->keyboard, (int32_t) e->x);
++            else RunnerMouse_onButtonDown(runner->mouse, button);
++        } else if (frame == e->frame + 3) {
++            if (isKey) RunnerKeyboard_onKeyUp(runner->keyboard, (int32_t) e->x);
++            else RunnerMouse_onButtonUp(runner->mouse, button);
++        }
++    }
++    if (stickUsed) {
++        GamepadSlot* slot = &runner->gamepads->slots[0];
++        slot->connected = true;
++        slot->deadzone = 0;
++        slot->axisValue[0] = (float) stickX;
++        slot->axisValue[1] = (float) stickY;
++    }
++}
++
++#ifdef PLATFORM_VITA
++DataWin* VitaBoot_parse(const char* path, DataWinParserOptions options); // vita/main.c
++#endif
++
+ int loop(CommandLineArgs args, const char *argv0) {
+ #ifdef _WIN32
+     timeBeginPeriod(1);
+@@ -533,6 +698,11 @@ int loop(CommandLineArgs args, const char *argv0) {
+     bool fastForwardActive = false;
+     bool fastForwardTabPrev = false;
+     bool showDebugOverlay = args.debug;
++#ifdef PLATFORM_VITA
++    const bool engineKeys = false; // F6-F9 are the D-pad here
++#else
++    const bool engineKeys = getenv("BS_INPUT_SCRIPT") == nullptr;
++#endif
+     while (true) {
+         logInfo("Loading %s...\n", args.dataWinPath);
+ 
+@@ -597,7 +767,11 @@ int loop(CommandLineArgs args, const char *argv0) {
+         options.lazyLoadTextures = args.lazyTextures;
+         options.lazyLoadAudio = args.lazyAudio;
+         options.eagerlyLoadedRooms = args.eagerRooms;
++#ifdef PLATFORM_VITA
++        DataWin* dataWin = VitaBoot_parse(currentDataWinPath, options); // also starts the graphics
++#else
+         DataWin* dataWin = DataWin_parse(currentDataWinPath, options);
++#endif
+ 
+         Gen8* gen8 = &dataWin->gen8;
+         logInfo("Loaded \"%s\" (%d) successfully! [WAD Version %u / GameMaker version %u.%u.%u.%u]\n", gen8->name, gen8->gameID, gen8->wadVersion, dataWin->detectedFormat.major, dataWin->detectedFormat.minor, dataWin->detectedFormat.release, dataWin->detectedFormat.build);
+@@ -816,6 +990,11 @@ int loop(CommandLineArgs args, const char *argv0) {
+         bsGetDirname(dataWinDir);
+         const char* savePath = args.saveFolder != nullptr ? args.saveFolder : dataWinDir;
+         OverlayFileSystem* overlayFs = OverlayFileSystem_create(dataWinDir, savePath);
++#ifdef PLATFORM_VITA
++        OverlayFileSystem_setModsPath(overlayFs, VITA_DATA_DIR "/mods"); // also when the game itself is inside the VPK
++#else
++        if (getenv("BS_MODS") != nullptr) OverlayFileSystem_setModsPath(overlayFs, getenv("BS_MODS"));
++#endif
+         free(dataWinDir);
+ 
+         gfx = args.renderer;
+@@ -1084,7 +1263,9 @@ int loop(CommandLineArgs args, const char *argv0) {
+                 continue;
+             }
+             
+-            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_F8)) {
++            applyScriptedInput(runner, runner->frameCount);
++
++            if (engineKeys && RunnerKeyboard_checkPressed(runner->keyboard, VK_F8)) {
+                 bool isPaused = Runner_isPaused(runner);
+                 Runner_setPaused(runner, !isPaused);
+             }
+@@ -1240,6 +1421,7 @@ int loop(CommandLineArgs args, const char *argv0) {
+             // Run one game step (Begin Step, Keyboard, Alarms, Step, End Step, room transitions)
+             if (shouldStep) {
+                 Runner_step(runner);
++                Trophies_frame(runner);
+             }
+ 
+             if (freeCamActive) {
+@@ -1365,7 +1547,7 @@ int loop(CommandLineArgs args, const char *argv0) {
+                 Runner_beginFrame(runner, gameW, gameH, winW, winH, fbWidth, fbHeight);
+ 
+                 double mx, my;
+-                platformGetMousePos(&mx, &my);
++                Loop_getMousePos(&mx, &my);
+                 Runner_updateMousePosition(runner, winW, winH, mx, my);
+ 
+                 Runner_drawViews(runner, gameW, gameH, debugShowCollisionMasks);
+@@ -1441,7 +1623,10 @@ int loop(CommandLineArgs args, const char *argv0) {
+             // Capture screenshot if this frame matches a requested frame
+             bool shouldScreenshot = hmget(args.screenshotFrames, runner->frameCount);
+ 
+-            if (shouldScreenshot || RunnerKeyboard_checkPressed(runner->keyboard, VK_F5)) {
++            // BS_DIAG draws one known shape on each of several small surfaces, to tell which part of the drawing works.
++            if (shouldScreenshot && getenv("BS_DIAG") != nullptr) diagnoseDrawing(runner, renderer);
++
++            if (shouldScreenshot || engineKeys && RunnerKeyboard_checkPressed(runner->keyboard, VK_F5)) {
+                 captureScreenshot(0, args.screenshotPattern, runner->frameCount, fbWidth, fbHeight, true);
+                 glBindFramebuffer(GL_FRAMEBUFFER, *hostFramebuffer);
+             }
+@@ -1449,7 +1634,7 @@ int loop(CommandLineArgs args, const char *argv0) {
+             // Dump all surfaces if this frame matches a requested frame
+             bool shouldDumpSurfaces = hmget(args.screenshotSurfacesFrames, runner->frameCount);
+ 
+-            if (shouldDumpSurfaces || RunnerKeyboard_checkPressed(runner->keyboard, VK_F6)) {
++            if (shouldDumpSurfaces || engineKeys && RunnerKeyboard_checkPressed(runner->keyboard, VK_F6)) {
+                 GLRenderer* gl = (GLRenderer*) renderer;
+                 dumpAllSurfaces(gl, args.screenshotSurfacesPattern, runner->frameCount);
+                 glBindFramebuffer(GL_FRAMEBUFFER, *hostFramebuffer);
+diff --git a/src/loop.h b/src/loop.h
+index f7c6bdd..6656820 100644
+--- a/src/loop.h
++++ b/src/loop.h
+@@ -5,6 +5,9 @@
+ 
+ char** extractRunnerArguments(char* rawArguments);
+ int loop(CommandLineArgs args, const char *argv0);
++// Mouse position in window pixels, for window_mouse_get_x/y and window_mouse_set.
++void Loop_getMousePos(double* x, double* y);
++void Loop_setMousePos(double x, double y);
+ void freeCommandLineArgs(CommandLineArgs* args);
+ 
+ #endif
+diff --git a/src/native_scripts.c b/src/native_scripts.c
+new file mode 100644
+index 0000000..aab8b37
+--- /dev/null
++++ b/src/native_scripts.c
+@@ -0,0 +1,511 @@
++#include "native_scripts.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "instance.h"
++#include "renderer.h"
++#include "runner.h"
++#include "text_utils.h"
++#include "utils.h"
++
++static bool spriteSize(VMContext* ctx, int32_t sprite, GMLReal* w, GMLReal* h) {
++    if (0 > sprite || (uint32_t) sprite >= ctx->dataWin->sprt.count) return false;
++    *w = (GMLReal) ctx->dataWin->sprt.sprites[sprite].width;
++    *h = (GMLReal) ctx->dataWin->sprt.sprites[sprite].height;
++    return true;
++}
++
++static int32_t resolveSubimg(VMContext* ctx, RValue value) {
++    int32_t subimg = RValue_toInt32(value);
++    if (0 > subimg && ctx->currentCallFrame->self != nullptr) subimg = (int32_t) ctx->currentCallFrame->self->imageIndex;
++    return subimg;
++}
++
++static int32_t varIdByName(VMContext* ctx, const char* name) {
++    ptrdiff_t slot = shgeti(ctx->varNameMap, (char*) name);
++    return slot >= 0 ? ctx->varNameMap[slot].value : -1;
++}
++
++// draw_wavy(x, y, sprite, subimg, amplitude, step, phase)
++static RValue native_draw_wavy(VMContext* ctx, RValue* args, int32_t argCount) {
++    static VMContext* cachedFor = nullptr;
++    static int32_t wavyIniId, iId;
++    if (cachedFor != ctx) {
++        wavyIniId = varIdByName(ctx, "wavy_ini");
++        iId = varIdByName(ctx, "i");
++        cachedFor = ctx;
++    }
++
++    Renderer* renderer = ctx->runner->renderer;
++    if (7 > argCount || renderer == nullptr || wavyIniId == -1) return RValue_makeReal(0.0);
++    RValue* setting = IntRValueHashMap_findSlot(&ctx->globalScopeInstance->selfVars, wavyIniId);
++    if (setting == nullptr) return RValue_makeReal(0.0);
++    GMLReal wavy = RValue_toReal(*setting);
++
++    int32_t sprite = RValue_toInt32(args[2]);
++    int32_t subimg = resolveSubimg(ctx, args[3]);
++    GMLReal x = RValue_toReal(args[0]), y = RValue_toReal(args[1]);
++
++    if (wavy == 1.0) {
++        GMLReal amp = RValue_toReal(args[4]), step = RValue_toReal(args[5]), phase = RValue_toReal(args[6]);
++        GMLReal w = 0, h = 0;
++        spriteSize(ctx, sprite, &w, &h);
++        int32_t rows = (int32_t) h;
++        repeat(rows, i) {
++            Renderer_drawSpritePart(renderer, sprite, subimg, 0.0f, (float) i, (float) w, 1.0f, (float) (x + GMLReal_sin(phase) * amp), (float) (y + i));
++            phase += step;
++        }
++        // The GML loop counter is an instance variable, so other code can see its final value.
++        if (iId != -1 && ctx->currentCallFrame->self != nullptr) Instance_setSelfVar(ctx->currentCallFrame->self, iId, RValue_makeReal((GMLReal) rows));
++    } else if (wavy == 0.0) {
++        Renderer_drawSprite(renderer, sprite, subimg, (float) x, (float) y);
++    }
++    return RValue_makeReal(0.0);
++}
++
++// First tile edge at or before "start" on the grid that passes through "origin".
++static GMLReal firstTile(GMLReal start, GMLReal origin, GMLReal size, GMLReal eps) {
++    GMLReal a = GMLReal_fmod(start, size), b = GMLReal_fmod(origin, size);
++    return start - (a - b) - size * ((b - a > eps) ? 1.0 : 0.0);
++}
++
++// draw_sprite_tiled_area(sprite, subimg, xx, yy, x1, y1, x2, y2)
++static RValue native_draw_sprite_tiled_area(VMContext* ctx, RValue* args, int32_t argCount) {
++    Renderer* renderer = ctx->runner->renderer;
++    GMLReal sw = 0, sh = 0;
++    int32_t sprite = argCount >= 8 ? RValue_toInt32(args[0]) : -1;
++    if (renderer == nullptr || !spriteSize(ctx, sprite, &sw, &sh) || 0 >= sw || 0 >= sh) return RValue_makeReal(0.0);
++
++    int32_t subimg = resolveSubimg(ctx, args[1]);
++    GMLReal x1 = RValue_toReal(args[4]), y1 = RValue_toReal(args[5]), x2 = RValue_toReal(args[6]), y2 = RValue_toReal(args[7]);
++    GMLReal eps = ctx->runner->mathEpsilon;
++    GMLReal firstJ = firstTile(y1, RValue_toReal(args[3]), sh, eps);
++
++    for (GMLReal i = firstTile(x1, RValue_toReal(args[2]), sw, eps); i - x2 <= eps; i += sw) {
++        GMLReal left = i - x1 <= eps ? x1 - i : 0.0;
++        GMLReal width = x2 - (i + sw) <= eps ? ((sw - ((i + sw) - x2)) + 1) - left : sw - left;
++        for (GMLReal j = firstJ; j - y2 <= eps; j += sh) {
++            GMLReal top = j - y1 <= eps ? y1 - j : 0.0;
++            GMLReal height = y2 - (j + sh) <= eps ? ((sh - ((j + sh) - y2)) + 1) - top : sh - top;
++            Renderer_drawSpritePart(renderer, sprite, subimg, (float) left, (float) top, (float) width, (float) height, (float) (i + left), (float) (j + top));
++        }
++    }
++    return RValue_makeReal(0.0);
++}
++
++typedef struct { char* data; size_t len, cap; } Out;
++
++static void append(Out* out, const char* text, size_t len) {
++    if (out->len + len + 1 > out->cap) {
++        out->cap = (out->len + len + 1) * 2;
++        out->data = (char*) safeRealloc(out->data, out->cap);
++    }
++    memcpy(out->data + out->len, text, len);
++    out->len += len;
++    out->data[out->len] = '\0';
++}
++
++// string_wordwrap_width(text, maxWidth, break, force)
++// The GML measures the whole line again for every character. This keeps a running width instead,
++// adding the same numbers in the same order as TextUtils_measureLineWidth.
++static RValue native_string_wordwrap_width(VMContext* ctx, RValue* args, int32_t argCount) {
++    if (4 > argCount) return RValue_makeOwnedString(safeStrdup(""));
++    Runner* runner = ctx->runner;
++    DataWin* dataWin = ctx->dataWin;
++    int32_t fontIndex = runner->renderer->drawFont;
++    Font* font = (0 > fontIndex || dataWin->font.count <= (uint32_t) fontIndex) ? nullptr : &dataWin->font.fonts[fontIndex];
++
++    char* source = RValue_toString(args[0], dataWin);
++    char* brk = args[2].type == RVALUE_STRING ? RValue_toString(args[2], dataWin) : safeStrdup("#");
++    GMLReal maxWidth = RValue_toReal(args[1]);
++    bool force = RValue_toReal(args[3]) > 0.5;
++    GMLReal eps = runner->mathEpsilon;
++    size_t brkLen = strlen(brk);
++
++    Out out = {0};
++    append(&out, "", 0);
++
++    const char* line = source;
++    int32_t len = (int32_t) strlen(source);
++    bool continued = false;
++    while (true) {
++        int32_t start = 0;          // first byte of character number "pos"
++        int32_t spaceEnd = -1;      // byte after the last space, -1 if none was seen
++        float widest = 0, width = 0;
++        FontGlyph* previous = nullptr;
++        bool first = true, broke = false;
++
++        while (len > start) {
++            int32_t end = start;
++            uint16_t ch = TextUtils_decodeUtf8(line, len, &end);
++
++            if (font != nullptr) {
++                if (TextUtils_isNewlineChar(line[start])) {
++                    width = 0;
++                    previous = nullptr;
++                } else {
++                    if (previous != nullptr) width += TextUtils_getKerningOffset(previous, ch);
++                    previous = TextUtils_findGlyph(font, ch);
++                    if (previous != nullptr) width += previous->shift;
++                    if (width > widest) widest = width;
++                }
++            }
++
++            // The original restarts at character 2 after every break, so it never measures character 1
++            // of a continued line alone, and never treats character 1 as a space.
++            bool measured = !first || !continued;
++            if (!first && line[start] == ' ') spaceEnd = end;
++
++            if (measured && font != nullptr && (GMLReal) (widest * font->scaleX) - maxWidth > eps) {
++                int32_t cut = -1;
++                if (spaceEnd != -1) cut = spaceEnd;
++                else if (force) cut = start;
++                if (cut != -1) {
++                    append(&out, line, (size_t) cut);
++                    append(&out, brk, brkLen);
++                    line += cut;
++                    len -= cut;
++                    broke = continued = true;
++                    break;
++                }
++            }
++            first = false;
++            start = end;
++        }
++        if (!broke) break;
++    }
++    append(&out, line, (size_t) len);
++    free(source);
++    free(brk);
++    return RValue_makeOwnedString(out.data);
++}
++
++static int32_t csvCode = -1;
++static uint32_t csvInC = 0; // calls that did not need the GML
++
++static uint32_t csvByte(const uint8_t* data, int32_t size, int32_t* pos) {
++    uint32_t value = *pos < size ? data[*pos] : 0;
++    (*pos)++;
++    return value;
++}
++
++// The one character in "text", or 0 when it holds more or less than one. The game's quote mark is a 4-byte one.
++static uint32_t csvDelimiter(const char* text) {
++    int32_t size = (int32_t) strlen(text), pos = 0;
++    uint32_t value = csvByte((const uint8_t*) text, size, &pos);
++    int extra = (value & 224) == 192 ? 1 : (value & 240) == 224 ? 2 : (value & 248) == 240 ? 3 : 0;
++    if (extra > 0) value &= extra == 1 ? 31 : extra == 2 ? 15 : 7;
++    repeat(extra, k) value = (value << 6) | (csvByte((const uint8_t*) text, size, &pos) & 63);
++    return pos == size ? value : 0;
++}
++
++static RValue csvText(const Out* cell) {
++    char* text = (char*) safeMalloc(cell->len + 1);
++    if (cell->len > 0) memcpy(text, cell->data, cell->len);
++    text[cell->len] = '\0';
++    return RValue_makeOwnedString(text);
++}
++
++// scrCsv_to_grid_new(file, force_strings, cell_delimiter, string_delimiter, newline_alt)
++// The GML reads the 27 language files byte by byte, which took 55 seconds of the start on the Vita.
++// Same state machine, quirks included; calls that want numbers instead of text still run the GML.
++static RValue native_csv_to_grid(VMContext* ctx, RValue* args, int32_t argCount) {
++    uint8_t* data = nullptr;
++    int32_t size = 0;
++    bool simple = argCount >= 2 && args[1].type != RVALUE_UNDEFINED && RValue_toReal(args[1]) == 1.0;
++    uint32_t delims[2] = { ',', '"' };
++    for (int32_t i = 2; simple && i < 4 && i < argCount; i++) {
++        if (args[i].type == RVALUE_UNDEFINED) continue;
++        simple = args[i].type == RVALUE_STRING && args[i].string != nullptr;
++        if (simple) delims[i - 2] = csvDelimiter(args[i].string);
++        if (delims[i - 2] == 0) simple = false;
++    }
++    if (simple) {
++        char* name = RValue_toString(args[0], ctx->dataWin);
++        FileSystem* fs = ctx->runner->fileSystem;
++        simple = fs->vtable->readFileBinary(fs, name, &data, &size);
++        free(name);
++    }
++    if (!simple) {
++        CallFrame* frame = ctx->currentCallFrame;
++        return VM_executeCode(ctx, csvCode, frame->self, frame->other, frame->eventObjectIndex, frame->eventType, frame->eventSubtype, argCount);
++    }
++
++    csvInC++;
++    bool newlineAlt = argCount >= 5 && args[4].type != RVALUE_UNDEFINED && RValue_toReal(args[4]) > 0.5;
++    int32_t pos = 0, total = size;
++    if (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) { pos = 3; total = size - 3; }
++
++    typedef struct { RValue* cells; int32_t count; } Row; // cells the file really has in this row
++    Row* rows = nullptr;
++    Row row = {0};
++    arrput(rows, row);
++    int32_t width = 0;
++    uint32_t prev = 0, val = 0;
++    bool inString = false, newline = false;
++    Out cell = {0};
++
++    #define END_CELL() do { Row* r = &rows[arrlen(rows) - 1]; arrput(r->cells, csvText(&cell)); r->count++; if (r->count > width) width = r->count; } while (0)
++    for (int32_t i = 0; i < total; i++) {
++        prev = val;
++        val = csvByte(data, size, &pos);
++        int extra = (val & 224) == 192 ? 1 : (val & 240) == 224 ? 2 : (val & 248) == 240 ? 3 : 0;
++        if (extra > 0) {
++            val &= extra == 1 ? 31 : extra == 2 ? 15 : 7;
++            repeat(extra, k) val = (val << 6) | (csvByte(data, size, &pos) & 63);
++            i += extra;
++        }
++        if (val == delims[1]) {
++            if (inString) {
++                if (pos < size && data[pos] == delims[1]) continue;
++                if (prev == delims[1]) {
++                    char mark[4];
++                    append(&cell, mark, (size_t) TextUtils_utf8EncodeCodepoint(delims[1], mark));
++                    continue;
++                }
++            }
++            inString = !inString;
++            continue;
++        }
++        newline = val == 10 && (newlineAlt || prev == 13);
++        if (!newlineAlt && inString && newline) continue;
++        if ((val == delims[0] || newline) && !inString) {
++            END_CELL();
++            cell.len = 0;
++            if (newline) arrput(rows, row);
++        } else if (prev == 92 && val == 110) {
++            while (cell.len > 0 && (cell.data[--cell.len] & 0xC0) == 0x80) {}
++            append(&cell, "\r", 1);
++        } else if ((val != 10 && val != 13) || inString) {
++            char utf8[4];
++            int32_t n = TextUtils_utf8EncodeCodepoint(val, utf8);
++            if (n > 0 && val != 0) append(&cell, utf8, (size_t) n);
++        }
++    }
++    if (cell.len > 0) END_CELL();
++    #undef END_CELL
++
++    int32_t height = (int32_t) arrlen(rows), last = height - 1;
++    if (newline) height--;
++    if (width == 0) width = 1;
++    RValue size2[2] = { RValue_makeReal(width), RValue_makeReal(height) };
++    RValue id = VM_findBuiltin(ctx, "ds_grid_create")(ctx, size2, 2);
++    DsGrid* grid = &ctx->runner->dsGridPool[RValue_toInt32(id)];
++    repeat(last + 1, y) {
++        repeat(width, x) {
++            bool has = x < rows[y].count;
++            if (y >= height) { if (has) RValue_free(&rows[y].cells[x]); }
++            else if (has) grid->items[x + y * width] = rows[y].cells[x];
++            else if (y < last || (x == 0 && y == 0)) grid->items[x + y * width] = RValue_makeOwnedString(safeStrdup(""));
++        }
++        arrfree(rows[y].cells);
++    }
++    arrfree(rows);
++    free(cell.data);
++    free(data);
++    return id;
++}
++
++static const struct { const char* name; BuiltinFunc func; } SCRIPTS[] = {
++    { "draw_wavy", native_draw_wavy },
++    { "draw_sprite_tiled_area", native_draw_sprite_tiled_area },
++    { "string_wordwrap_width", native_string_wordwrap_width },
++    { "scrCsv_to_grid_new", native_csv_to_grid },
++};
++#define SCRIPT_COUNT 4
++
++#ifndef PLATFORM_VITA
++// BS_NATIVE_CHECK runs the C and the GML version of every call and compares what they draw and return.
++typedef struct { int32_t tpag; float v[12]; uint32_t color; } DrawRecord;
++static struct { DrawRecord* items; size_t count, cap; } records[2];
++static int recordInto;
++static RendererVtable* realVtable;
++static int32_t checkCode[SCRIPT_COUNT];
++static uint32_t checkCalls[SCRIPT_COUNT], checkDraws[SCRIPT_COUNT], checkBad[SCRIPT_COUNT];
++
++static void record(int32_t tpag, const float* v, uint32_t color) {
++    if (records[recordInto].count == records[recordInto].cap) {
++        records[recordInto].cap = records[recordInto].cap * 2 + 256;
++        records[recordInto].items = safeRealloc(records[recordInto].items, records[recordInto].cap * sizeof(DrawRecord));
++    }
++    DrawRecord* r = &records[recordInto].items[records[recordInto].count++];
++    memset(r, 0, sizeof(*r));
++    r->tpag = tpag;
++    memcpy(r->v, v, sizeof(r->v));
++    r->color = color;
++}
++
++static void recordSprite(Renderer* renderer, int32_t tpag, float x, float y, float ox, float oy, float xs, float ys, float angle, uint32_t color, float alpha) {
++    float v[12] = { x, y, ox, oy, xs, ys, angle, alpha, -1, -1, -1, -1 };
++    record(tpag, v, color);
++    if (recordInto == 1) realVtable->drawSprite(renderer, tpag, x, y, ox, oy, xs, ys, angle, color, alpha);
++}
++
++static void recordPart(Renderer* renderer, int32_t tpag, float l, float t, float w, float h, float x, float y, float xs, float ys, float angle, float px, float py, uint32_t color, float alpha) {
++    float v[12] = { l, t, w, h, x, y, xs, ys, angle, px, py, alpha };
++    record(tpag, v, color);
++    if (recordInto == 1) realVtable->drawSpritePart(renderer, tpag, l, t, w, h, x, y, xs, ys, angle, px, py, color, alpha);
++}
++
++static double selfI(VMContext* ctx) {
++    Instance* self = ctx->currentCallFrame->self;
++    RValue* slot = self != nullptr ? IntRValueHashMap_findSlot(&self->selfVars, varIdByName(ctx, "i")) : nullptr;
++    return slot != nullptr && slot->type != RVALUE_UNDEFINED ? (double) RValue_toReal(*slot) : -12345.0;
++}
++
++static RValue checkCall(int n, VMContext* ctx, RValue* args, int32_t argCount) {
++    Renderer* renderer = ctx->runner->renderer;
++    static RendererVtable recording;
++    realVtable = renderer->vtable;
++    recording = *realVtable;
++    recording.drawSprite = recordSprite;
++    recording.drawSpritePart = recordPart;
++    records[0].count = records[1].count = 0;
++    renderer->vtable = &recording;
++
++    recordInto = 0;
++    RValue mine = SCRIPTS[n].func(ctx, args, argCount);
++    double mineI = selfI(ctx);
++    recordInto = 1;
++    CallFrame* frame = ctx->currentCallFrame;
++    RValue theirs = VM_executeCode(ctx, checkCode[n], frame->self, frame->other, frame->eventObjectIndex, frame->eventType, frame->eventSubtype, argCount);
++    renderer->vtable = realVtable;
++
++    char* a = RValue_toString(mine, ctx->dataWin);
++    char* b = RValue_toString(theirs, ctx->dataWin);
++    bool same = (n == 0 || strcmp(a, b) == 0) && records[0].count == records[1].count && (n != 0 || mineI == selfI(ctx))
++        && (records[0].count == 0 || memcmp(records[0].items, records[1].items, records[0].count * sizeof(DrawRecord)) == 0);
++    checkCalls[n]++;
++    checkDraws[n] += (uint32_t) records[1].count;
++    if (!same && checkBad[n]++ < 5)
++        fprintf(stderr, "NATIVECHECK DIFFERENT %s: draws %zu vs %zu, C \"%s\" GML \"%s\", i %g vs %g\n", SCRIPTS[n].name, records[0].count, records[1].count, a, b, mineI, selfI(ctx));
++    free(a);
++    free(b);
++    RValue_free(&mine);
++    return theirs;
++}
++
++// Random text through string_wordwrap_width: spaces, line breaks, accents, long words, narrow widths.
++static void fuzzWordwrap(VMContext* ctx) {
++    static const char* PIECES[] = { "a", "i", "W", "the", "horror", " ", " ", " ", "  ", "\n", "\r\n", "#", "\xC3\xA9", "\xE2\x80\x99", "supercalifragilistic", ".", ",", "-", "1", "\xC5\x82" };
++    uint32_t rng = 12345;
++    #define RND(n) ((rng = rng * 1103515245u + 12345u) >> 16) % (n)
++    repeat(4000, k) {
++        char text[1024] = "";
++        int pieces = (int) (RND(30));
++        repeat(pieces, p) strcat(text, PIECES[RND(20)]);
++        (ctx->stack.slots[ctx->stack.top++] = RValue_makeOwnedString(safeStrdup(text)));
++        (ctx->stack.slots[ctx->stack.top++] = RValue_makeReal((GMLReal) (RND(240))));
++        (ctx->stack.slots[ctx->stack.top++] = RValue_makeOwnedString(safeStrdup((RND(2)) ? "#" : "")));
++        (ctx->stack.slots[ctx->stack.top++] = RValue_makeReal((GMLReal) (RND(2))));
++        RValue result = checkCall(2, ctx, &ctx->stack.slots[ctx->stack.top - 4], 4);
++        RValue_free(&result);
++        repeat(4, q) RValue_free(&ctx->stack.slots[--ctx->stack.top]);
++    }
++    #undef RND
++}
++
++static void checkReport(void) {
++    repeat(SCRIPT_COUNT, n) fprintf(stderr, "NATIVECHECK %s: %u calls, %u draws, %u different\n", SCRIPTS[n].name, checkCalls[n], checkDraws[n], checkBad[n]);
++}
++static RValue check0(VMContext* ctx, RValue* args, int32_t argCount) { return checkCall(0, ctx, args, argCount); }
++static RValue check1(VMContext* ctx, RValue* args, int32_t argCount) { return checkCall(1, ctx, args, argCount); }
++static RValue check2(VMContext* ctx, RValue* args, int32_t argCount) {
++    static bool fuzzed = false;
++    if (!fuzzed) { fuzzed = true; fuzzWordwrap(ctx); }
++    return checkCall(2, ctx, args, argCount);
++}
++
++// Compares the grids that the C and the GML version make, cell by cell, for this file in every language.
++static RValue checkCsvFile(VMContext* ctx, RValue* args, int32_t argCount) {
++    CallFrame* frame = ctx->currentCallFrame;
++    uint32_t before = csvInC;
++    RValue mine = native_csv_to_grid(ctx, args, argCount);
++    bool same = csvInC == before + 1;
++    if (!same) fprintf(stderr, "NATIVECHECK DIFFERENT csv: the C version left \"%s\" to the GML\n", args[0].string);
++    RValue theirs = VM_executeCode(ctx, checkCode[3], frame->self, frame->other, frame->eventObjectIndex, frame->eventType, frame->eventSubtype, argCount);
++    DsGrid* a = &ctx->runner->dsGridPool[RValue_toInt32(mine)];
++    DsGrid* b = &ctx->runner->dsGridPool[RValue_toInt32(theirs)];
++    checkCalls[3]++;
++    if (a == b || a->width != b->width || a->height != b->height) {
++        fprintf(stderr, "NATIVECHECK DIFFERENT csv size %dx%d vs %dx%d\n", a->width, a->height, b->width, b->height);
++        same = false;
++    }
++    int32_t cells = same ? a->width * a->height : 0;
++    repeat(cells, i) {
++        char* x = RValue_toString(a->items[i], ctx->dataWin);
++        char* y = RValue_toString(b->items[i], ctx->dataWin);
++        if (a->items[i].type != b->items[i].type || strcmp(x, y) != 0) {
++            if (same) fprintf(stderr, "NATIVECHECK DIFFERENT csv cell %d: \"%s\" vs \"%s\"\n", i, x, y);
++            same = false;
++        }
++        free(x);
++        free(y);
++    }
++    checkDraws[3] += (uint32_t) cells;
++    if (!same) checkBad[3]++;
++    RValue destroyed = VM_findBuiltin(ctx, "ds_grid_destroy")(ctx, &mine, 1);
++    RValue_free(&destroyed);
++    return theirs;
++}
++
++static RValue checkCsv(VMContext* ctx, RValue* args, int32_t argCount) {
++    static const char* LANGUAGES[] = { "chs", "cht", "fra", "ger", "jap", "kor", "pol" };
++    char* path = RValue_toString(args[0], ctx->dataWin);
++    if (strncmp(path, "language/eng", 12) == 0) {
++        repeat(7, i) {
++            char* other = safeStrdup(path);
++            memcpy(other + 9, LANGUAGES[i], 3);
++            RValue_free(&args[0]);
++            args[0] = RValue_makeOwnedString(other);
++            RValue grid = checkCsvFile(ctx, args, argCount);
++            RValue destroyed = VM_findBuiltin(ctx, "ds_grid_destroy")(ctx, &grid, 1);
++            RValue_free(&destroyed);
++        }
++        RValue_free(&args[0]);
++        args[0] = RValue_makeOwnedString(safeStrdup(path));
++    }
++    free(path);
++    return checkCsvFile(ctx, args, argCount);
++}
++static const BuiltinFunc CHECKS[SCRIPT_COUNT] = { check0, check1, check2, checkCsv };
++#endif
++
++#ifndef PLATFORM_VITA
++// BS_ACHIEVEMENTS=1 prints the game's achievement list once the page is open; tools/make_trophies.py reads it.
++static RValue printAchievement(VMContext* ctx, RValue* args, int32_t argCount) {
++    static int32_t printed = 0;
++    if (argCount < 5 || printed >= 200) return RValue_makeUndefined();
++    printed++;
++    char* text[5];
++    repeat(5, i) text[i] = RValue_toString(args[i], ctx->dataWin);
++    logInfo("ACHIEVEMENT\t%s\t%s\t%s\t%s\t%s\n", text[0], text[1], text[2], text[3], text[4]);
++    repeat(5, i) free(text[i]);
++    return RValue_makeUndefined();
++}
++#endif
++
++BuiltinFunc NativeScripts_find(DataWin* dataWin, const char* name, MAYBE_UNUSED int32_t codeIndex) {
++    if (dataWin->gen8.name == nullptr || strcmp(dataWin->gen8.name, "wohgame") != 0) return nullptr;
++    if (getenv("BS_NO_NATIVE") != nullptr) return nullptr;
++    if (strncmp(name, "gml_Script_", 11) == 0) name += 11;
++#ifndef PLATFORM_VITA
++    if (strcmp(name, "achievement_display") == 0 && getenv("BS_ACHIEVEMENTS") != nullptr) return printAchievement;
++#endif
++    repeat(SCRIPT_COUNT, i) {
++        if (strcmp(name, SCRIPTS[i].name) != 0) continue;
++        if (SCRIPTS[i].func == native_csv_to_grid) csvCode = codeIndex;
++#ifndef PLATFORM_VITA
++        if (getenv("BS_NATIVE_CHECK") != nullptr) {
++            static bool registered = false;
++            if (!registered) { registered = true; atexit(checkReport); }
++            checkCode[i] = codeIndex;
++            return CHECKS[i];
++        }
++#endif
++        return SCRIPTS[i].func;
++    }
++    return nullptr;
++}
+diff --git a/src/native_scripts.h b/src/native_scripts.h
+new file mode 100644
+index 0000000..566f64a
+--- /dev/null
++++ b/src/native_scripts.h
+@@ -0,0 +1,10 @@
++#ifndef _BS_NATIVE_SCRIPTS_H_
++#define _BS_NATIVE_SCRIPTS_H_
++
++#include "vm.h"
++
++// C versions of World of Horror's heaviest GML scripts. Returns nullptr when "name" has none,
++// when the game is not World of Horror, or when BS_NO_NATIVE is set in the environment.
++BuiltinFunc NativeScripts_find(DataWin* dataWin, const char* name, int32_t codeIndex);
++
++#endif
+diff --git a/src/overlay_file_system.c b/src/overlay_file_system.c
+index 0e3d9ae..82222f5 100644
+--- a/src/overlay_file_system.c
++++ b/src/overlay_file_system.c
+@@ -1,6 +1,7 @@
+ #include "overlay_file_system.h"
+ #include "utils.h"
+ #include "stb_ds.h"
++#include "log.h"
+ 
+ #include "stdio_compat.h"
+ #include <stdlib.h>
+@@ -11,6 +12,7 @@
+ #ifdef _WIN32
+ #include <direct.h>
+ #include <windows.h>
++#define strncasecmp _strnicmp
+ #define overlayMkdir(path) _mkdir(path)
+ #define overlayRmdir(path) _rmdir(path)
+ #else
+@@ -39,7 +41,14 @@ static inline char* normalizePath(const char* path) {
+ }
+ 
+ static bool isAbsolute(const char* path) {
+-    return path != nullptr && path[0] == '/';
++    if (path == nullptr) return false;
++#ifdef PLATFORM_VITA
++    if (path[strcspn(path, ":/")] == ':') return true; // ux0:, app0:
++#endif
++#ifdef _WIN32
++    if (path[0] != '\0' && path[1] == ':') return true;
++#endif
++    return path[0] == '/';
+ }
+ 
+ // Joins basePath (assumed to end with '/') with a relative path. Absolute inputs pass through as-is.
+@@ -63,10 +72,119 @@ static bool pathExists(const char* fullPath) {
+     return stat(fullPath, &st) == 0;
+ }
+ 
++// ===[ Mods ]===
++
++static const char* const MOD_FOLDERS[] = { "character", "custom", "mystery", "sandbox", "test" };
++
++static bool isDirectory(const char* fullPath) {
++    struct stat st;
++    return stat(fullPath, &st) == 0 && S_ISDIR(st.st_mode);
++}
++
++// The game sometimes asks to read a folder. fopen() accepts that on the Vita, Linux and Android, and the size is then nonsense.
++static FILE* openExisting(const char* fullPath, const char* mode) {
++    return isDirectory(fullPath) ? nullptr : fopen(fullPath, mode);
++}
++
++static void trimSlashes(char* path) {
++    size_t len = strlen(path);
++    while (len > 1 && path[len - 1] == '/') path[--len] = '\0';
++}
++
++// Workshop mods reach their own files by climbing out of the game folder, "../../../workshop/content/<game>/<item>/custom/x.ito".
++// Returns the part below the item's folder, else nullptr.
++static const char* belowWorkshopItem(const char* normalized) {
++    static const char folder[] = "workshop/content/";
++    const char* rest = strstr(normalized, folder);
++    if (rest == nullptr) return nullptr;
++    rest += sizeof(folder) - 1;
++    repeat(2, i) {
++        rest = strchr(rest, '/');
++        if (rest == nullptr) return nullptr;
++        rest++;
++    }
++    return rest;
++}
++
++// The part of a normalized path below the game folder when it is one that mods can add to ("custom/x.ito"), else nullptr.
++// The caller frees the result. The game's code writes some separators twice.
++static char* modRelativePath(OverlayFileSystem* ofs, const char* normalized) {
++    if (arrlen(ofs->modRoots) == 0) return nullptr;
++    const char* rest = normalized;
++    const char* inItem = belowWorkshopItem(normalized);
++    if (inItem != nullptr) rest = inItem;
++    else if (strncmp(rest, ofs->bundlePath, strlen(ofs->bundlePath)) == 0) rest += strlen(ofs->bundlePath);
++    else if (strncmp(rest, ofs->savePath, strlen(ofs->savePath)) == 0) rest += strlen(ofs->savePath);
++    else if (isAbsolute(rest)) return nullptr;
++    char* relative = (char *)safeMalloc(strlen(rest) + 1);
++    size_t len = 0;
++    for (; *rest != '\0'; rest++) if (*rest != '/' || (len > 0 && relative[len - 1] != '/')) relative[len++] = *rest;
++    relative[len] = '\0';
++    trimSlashes(relative);
++    size_t first = strcspn(relative, "/");
++    repeat(sizeof(MOD_FOLDERS) / sizeof(MOD_FOLDERS[0]), i) {
++        if (strlen(MOD_FOLDERS[i]) == first && strncasecmp(relative, MOD_FOLDERS[i], first) == 0) return relative;
++    }
++    free(relative);
++    return nullptr;
++}
++
++// Finds a mod's file or folder for a path the game asked for, or returns nullptr. Two mods may both have an "icon.png",
++// so the mod that the last .ito file came from is asked first.
++static char* findInMods(OverlayFileSystem* ofs, const char* normalized) {
++    char* relative = modRelativePath(ofs, normalized);
++    if (relative == nullptr) return nullptr;
++    size_t len = strlen(relative);
++    bool isDefinition = len > 4 && strcasecmp(relative + len - 4, ".ito") == 0;
++    char* found = nullptr;
++    int32_t count = (int32_t) arrlen(ofs->modRoots);
++    for (int32_t i = -1; found == nullptr && i < count; i++) {
++        int32_t mod = i < 0 ? ofs->currentMod : i;
++        if (mod < 0) continue;
++        char* full = joinPath(ofs->modRoots[mod], relative);
++        if (pathExists(full)) {
++            found = full;
++            if (isDefinition) ofs->currentMod = mod;
++        } else free(full);
++    }
++    free(relative);
++    return found;
++}
++
++// Called with the path of an existing file or folder of the game itself.
++static bool preferOverMods(OverlayFileSystem* ofs, const char* full) {
++    size_t len = strlen(full);
++    bool isDefinition = len > 4 && strcasecmp(full + len - 4, ".ito") == 0;
++    if (isDefinition) {
++        ofs->currentMod = -1;
++        return true;
++    }
++    return ofs->currentMod < 0;
++}
++
+ // Returns a heap-allocated full path for reads. Absolute inputs pass through as-is.
+ // For relative inputs, savePath wins if the file exists there, else bundlePath.
+ static char* resolveForRead(OverlayFileSystem* ofs, const char* relativePath) {
+     char* normalized = normalizePath(relativePath);
++    char* modRelative = modRelativePath(ofs, normalized);
++    if (modRelative != nullptr) {
++        char* own = joinPath(ofs->bundlePath, modRelative);
++        free(modRelative);
++        bool exists = pathExists(own);
++        if (!exists || !preferOverMods(ofs, own)) {
++            char* fromMod = findInMods(ofs, normalized);
++            if (fromMod != nullptr) {
++                free(own);
++                free(normalized);
++                return fromMod;
++            }
++        }
++        if (exists) {
++            free(normalized);
++            return own;
++        }
++        free(own);
++    }
+     if (isAbsolute(normalized)) return normalized;
+ 
+     // Check if the path is already resolved
+@@ -125,6 +243,12 @@ static void ensureParentDir(const char* fullPath) {
+ static char* overlayResolvePath(FileSystem* fs, const char* relativePath) {
+     OverlayFileSystem* ofs = (OverlayFileSystem*) fs;
+     char* normalized = normalizePath(relativePath);
++    char* modRelative = modRelativePath(ofs, normalized);
++    if (modRelative != nullptr) {
++        free(modRelative);
++        free(normalized);
++        return resolveForRead(ofs, relativePath);
++    }
+     if (isAbsolute(normalized)) return normalized;
+ 
+     // Check if the path is already resolved
+@@ -145,13 +269,17 @@ static bool overlayFileExists(FileSystem* fs, const char* relativePath) {
+ 
+ static char* overlayReadFileText(FileSystem* fs, const char* relativePath) {
+     char* fullPath = resolveForRead((OverlayFileSystem*) fs, relativePath);
+-    FILE* f = fopen(fullPath, "rb");
++    FILE* f = openExisting(fullPath, "rb");
+     free(fullPath);
+     if (f == nullptr) return nullptr;
+ 
+     fseek(f, 0, SEEK_END);
+     long size = ftell(f);
+     fseek(f, 0, SEEK_SET);
++    if (size < 0) {
++        fclose(f);
++        return nullptr;
++    }
+ 
+     char* content = (char *)safeMalloc((size_t) size + 1);
+     size_t bytesRead = fread(content, 1, (size_t) size, f);
+@@ -191,13 +319,17 @@ static bool overlayRenameFile(FileSystem* fs, const char* oldRelativePath, const
+ 
+ static bool overlayReadFileBinary(FileSystem* fs, const char* relativePath, uint8_t** outData, int32_t* outSize) {
+     char* fullPath = resolveForRead((OverlayFileSystem*) fs, relativePath);
+-    FILE* f = fopen(fullPath, "rb");
++    FILE* f = openExisting(fullPath, "rb");
+     free(fullPath);
+     if (f == nullptr) return false;
+ 
+     fseek(f, 0, SEEK_END);
+     long size = ftell(f);
+     fseek(f, 0, SEEK_SET);
++    if (size < 0) {
++        fclose(f);
++        return false;
++    }
+ 
+     uint8_t* data = (uint8_t *)safeMalloc((size_t) size);
+     size_t bytesRead = fread(data, 1, (size_t) size, f);
+@@ -239,7 +371,7 @@ static void* overlayBinaryOpen(FileSystem* fs, const char* relativePath, int32_t
+     OverlayFileSystem* ofs = (OverlayFileSystem*) fs;
+     if (mode == GML_FILE_BIN_READ) {
+         char* path = resolveForRead(ofs, relativePath);
+-        FILE* f = fopen(path, "rb");
++        FILE* f = openExisting(path, "rb");
+         if (f == nullptr) { free(path); return nullptr; }
+         return overlayBinaryHandleNew(f, path);
+     }
+@@ -252,7 +384,7 @@ static void* overlayBinaryOpen(FileSystem* fs, const char* relativePath, int32_t
+     }
+     // GML_FILE_BIN_READWRITE: preserve existing contents
+     char* readPath = resolveForRead(ofs, relativePath);
+-    FILE* f = fopen(readPath, "r+b");
++    FILE* f = openExisting(readPath, "r+b");
+     if (f != nullptr) return overlayBinaryHandleNew(f, readPath);
+     free(readPath);
+     char* writePath = resolveForWrite(ofs, relativePath);
+@@ -310,8 +442,8 @@ static void overlayBinaryRewrite(MAYBE_UNUSED FileSystem* fs, void* handle) {
+ 
+ static bool overlayDirectoryExists(FileSystem* fs, const char* relativePath) {
+     char* fullPath = resolveForRead((OverlayFileSystem*) fs, relativePath);
+-    struct stat st;
+-    bool exists = (stat(fullPath, &st) == 0 && S_ISDIR(st.st_mode));
++    trimSlashes(fullPath); // Windows finds no folder with a slash at the end
++    bool exists = isDirectory(fullPath);
+     free(fullPath);
+     return exists;
+ }
+@@ -387,6 +519,10 @@ static void listSingleDir(FileSystemDirEntry** list, const char* fullDir) {
+ #endif
+ }
+ 
++static int compareEntries(const void* a, const void* b) {
++    return strcasecmp(((const FileSystemDirEntry*) a)->name, ((const FileSystemDirEntry*) b)->name);
++}
++
+ static FileSystemDirEntry* overlayListDirectory(FileSystem* fs, const char* relativeDirPath) {
+     OverlayFileSystem* ofs = (OverlayFileSystem*) fs;
+     char* normalized = normalizePath(relativeDirPath);
+@@ -402,7 +538,18 @@ static FileSystemDirEntry* overlayListDirectory(FileSystem* fs, const char* rela
+         listSingleDir(&list, bundleFull);
+         free(bundleFull);
+     }
++    char* modRelative = modRelativePath(ofs, normalized);
++    if (modRelative != nullptr) {
++        repeat(arrlen(ofs->modRoots), i) {
++            char* full = joinPath(ofs->modRoots[i], modRelative);
++            listSingleDir(&list, full);
++            free(full);
++        }
++        free(modRelative);
++    }
+     free(normalized);
++    // The order that Windows gives; the Vita lists files as they were copied.
++    if (arrlen(list) > 1) qsort(list, arrlen(list), sizeof(FileSystemDirEntry), compareEntries);
+     return list;
+ }
+ 
+@@ -429,6 +576,13 @@ static char* withTrailingSlash(const char* path) {
+     return out;
+ }
+ 
++static char* normalizedBase(const char* path) {
++    char* normalized = normalizePath(path);
++    char* out = withTrailingSlash(normalized);
++    free(normalized);
++    return out;
++}
++
+ OverlayFileSystem* OverlayFileSystem_create(const char* bundlePath, const char* savePath) {
+     OverlayFileSystem* fs = (OverlayFileSystem *)safeCalloc(1, sizeof(OverlayFileSystem));
+     fs->base.vtable = &overlayFileSystemVtable;
+@@ -452,13 +606,75 @@ OverlayFileSystem* OverlayFileSystem_create(const char* bundlePath, const char*
+     overlayFileSystemVtable.createDirectory = overlayCreateDirectory;
+     overlayFileSystemVtable.deleteDirectory = overlayDeleteDirectory;
+     overlayFileSystemVtable.listDirectory = overlayListDirectory;
+-    fs->bundlePath = withTrailingSlash(bundlePath);
+-    fs->savePath = withTrailingSlash(savePath);
++    fs->bundlePath = normalizedBase(bundlePath);
++    fs->savePath = normalizedBase(savePath);
++    fs->currentMod = -1;
+     return fs;
+ }
+ 
++// Adds "folder" as a mod when it has one of the folders that the game reads.
++static bool addModRoot(OverlayFileSystem* fs, const char* folder) {
++    char* root = withTrailingSlash(folder);
++    repeat(sizeof(MOD_FOLDERS) / sizeof(MOD_FOLDERS[0]), i) {
++        char* full = joinPath(root, MOD_FOLDERS[i]);
++        bool found = isDirectory(full);
++        free(full);
++        if (found) {
++            arrput(fs->modRoots, root);
++            logInfo("Mods: %s\n", root);
++            return true;
++        }
++    }
++    free(root);
++    return false;
++}
++
++static FileSystemDirEntry* listSorted(const char* folder) {
++    FileSystemDirEntry* list = nullptr;
++    listSingleDir(&list, folder);
++    if (arrlen(list) > 1) qsort(list, arrlen(list), sizeof(FileSystemDirEntry), compareEntries);
++    return list;
++}
++
++static void freeEntries(FileSystemDirEntry* list) {
++    repeat(arrlen(list), i) free(list[i].name);
++    arrfree(list);
++}
++
++void OverlayFileSystem_setModsPath(OverlayFileSystem* fs, const char* modsPath) {
++    char* base = normalizedBase(modsPath);
++    addModRoot(fs, base); // files put straight into the mods folder
++    FileSystemDirEntry* mods = listSorted(base);
++    repeat(arrlen(mods), i) {
++        if (!mods[i].isDirectory) continue;
++        char* folder = joinPath(base, mods[i].name);
++        bool isGameFolder = false;
++        repeat(sizeof(MOD_FOLDERS) / sizeof(MOD_FOLDERS[0]), k) if (strcasecmp(mods[i].name, MOD_FOLDERS[k]) == 0) isGameFolder = true;
++        if (!isGameFolder && !addModRoot(fs, folder)) {
++            // Unpacking a zip often makes a folder within the folder.
++            char* inner = withTrailingSlash(folder);
++            FileSystemDirEntry* nested = listSorted(inner);
++            bool any = false;
++            repeat(arrlen(nested), n) {
++                if (!nested[n].isDirectory) continue;
++                char* deeper = joinPath(inner, nested[n].name);
++                if (addModRoot(fs, deeper)) any = true;
++                free(deeper);
++            }
++            if (!any) logWarn("Mods: %s has no character, custom or mystery folder\n", folder);
++            freeEntries(nested);
++            free(inner);
++        }
++        free(folder);
++    }
++    freeEntries(mods);
++    free(base);
++}
++
+ void OverlayFileSystem_destroy(OverlayFileSystem* fs) {
+     if (fs == nullptr) return;
++    repeat(arrlen(fs->modRoots), i) free(fs->modRoots[i]);
++    arrfree(fs->modRoots);
+     free(fs->bundlePath);
+     free(fs->savePath);
+     free(fs);
+diff --git a/src/overlay_file_system.h b/src/overlay_file_system.h
+index 07f5bfc..0b66a21 100644
+--- a/src/overlay_file_system.h
++++ b/src/overlay_file_system.h
+@@ -17,9 +17,14 @@ typedef struct {
+     FileSystem base;
+     char* bundlePath; // includes trailing '/'
+     char* savePath; // includes trailing '/'
++    char** modRoots; // stb_ds array of mod folders, each with a trailing '/' (see OverlayFileSystem_setModsPath)
++    int32_t currentMod; // the mod that the last .ito file came from, or -1
+ } OverlayFileSystem;
+ 
+ OverlayFileSystem* OverlayFileSystem_create(const char* bundlePath, const char* savePath);
++// Loads mods from "modsPath": each folder in it holds "character", "custom" and "mystery" folders like a Steam Workshop item.
++// Their files appear as if they were in the game's own folders of those names. The game's own files win over a mod's.
++void OverlayFileSystem_setModsPath(OverlayFileSystem* fs, const char* modsPath);
+ void OverlayFileSystem_destroy(OverlayFileSystem* fs);
+ 
+ #endif /* _BS_OVERLAY_FILE_SYSTEM_H_ */
+diff --git a/src/renderer.h b/src/renderer.h
+index 06297d7..48e5b91 100644
+--- a/src/renderer.h
++++ b/src/renderer.h
+@@ -170,6 +170,7 @@ typedef struct {
+     void (*clearScreen)(Renderer* renderer, uint32_t color, float alpha);
+     int32_t (*createSpriteFromSurface)(Renderer* renderer, int32_t surfaceID, int32_t x, int32_t y, int32_t w, int32_t h, bool removeback, bool smooth, int32_t xorig, int32_t yorig);
+     void (*deleteSprite)(Renderer* renderer, int32_t spriteIndex);
++    int32_t (*addSprite)(Renderer* renderer, const char* path, int32_t frames, bool removeback, int32_t xorig, int32_t yorig); // optional: may be nullptr
+     BlendFactors (*gpuGetBlendFactors)(Renderer* renderer);
+     int32_t (*gpuGetBlendMode)(Renderer* renderer);
+     void (*gpuSetBlendMode)(Renderer* renderer, int32_t mode);
+diff --git a/src/runner.c b/src/runner.c
+index 79f1121..ff7f12d 100644
+--- a/src/runner.c
++++ b/src/runner.c
+@@ -3206,7 +3206,9 @@ void Runner_initFirstRoom(Runner* runner) {
+     repeat(dataWin->glob.count, i) {
+         int32_t codeId = dataWin->glob.codeIds[i];
+         if (codeId >= 0 && dataWin->code.count > (uint32_t) codeId) {
++#ifndef PLATFORM_VITA
+             logInfo("Runner: Executing global init script: %s\n", dataWin->code.entries[codeId].name);
++#endif
+             RValue result = VM_executeCode(
+                 runner->vmContext,
+                 codeId,
+diff --git a/src/text_utils.h b/src/text_utils.h
+index 84522b8..6cb352f 100644
+--- a/src/text_utils.h
++++ b/src/text_utils.h
+@@ -17,6 +17,15 @@
+ static inline FontGlyph* TextUtils_findGlyph(Font* font, uint16_t ch) {
+     // Fast path: ASCII codepoints go through a direct LUT, skipping the linear scan.
+     if (128 > ch) return font->glyphLUT[ch];
++    if (font->glyphsSorted) {
++        uint32_t low = 0, high = font->glyphCount;
++        while (high > low) {
++            uint32_t middle = (low + high) / 2;
++            if (ch > font->glyphs[middle].character) low = middle + 1;
++            else high = middle;
++        }
++        return font->glyphCount > low && font->glyphs[low].character == ch ? &font->glyphs[low] : nullptr;
++    }
+     repeat(font->glyphCount, i) {
+         if (font->glyphs[i].character == ch) return &font->glyphs[i];
+     }
+diff --git a/src/trophies.c b/src/trophies.c
+new file mode 100644
+index 0000000..554ee2d
+--- /dev/null
++++ b/src/trophies.c
+@@ -0,0 +1,70 @@
++#include "trophies.h"
++#include "gml_array.h"
++#include "log.h"
++#include "stb_ds.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define MAX_TROPHIES 128
++
++static struct { int32_t id, row, column; bool sent; } trophies[MAX_TROPHIES];
++static int32_t trophyCount = 0;
++
++bool Trophies_load(const char* path, char commId[16]) {
++    FILE* f = fopen(path, "r");
++    if (f == nullptr) return false;
++    trophyCount = 0;
++    if (fscanf(f, "%15s", commId) == 1) {
++        int id, row, column;
++        while (trophyCount < MAX_TROPHIES && fscanf(f, "%d %d %d", &id, &row, &column) == 3) {
++            if (id <= 0 || id >= MAX_TROPHIES) continue;
++            trophies[trophyCount].id = id;
++            trophies[trophyCount].row = row;
++            trophies[trophyCount].column = column;
++            trophies[trophyCount++].sent = false;
++        }
++    }
++    fclose(f);
++    return trophyCount > 0;
++}
++
++static bool isEarned(const char* value) {
++    if (value == nullptr) return false;
++    if (strcmp(value, "yes") == 0) return true;
++    return strlen(value) == 4 && strspn(value, "0123456789") == 4;
++}
++
++void Trophies_frame(Runner* runner) {
++#ifndef PLATFORM_VITA
++    static bool loaded = false;
++    if (!loaded) {
++        char commId[16];
++        loaded = true;
++        if (getenv("BS_TROPHIES") != nullptr && Trophies_load(getenv("BS_TROPHIES"), commId)) logInfo("TROPHY %s, %d trophies\n", commId, trophyCount);
++    }
++#else
++    if (!VitaTrophies_ready()) return;
++#endif
++    if (trophyCount == 0 || runner->frameCount % 15 != 0) return;
++    VMContext* ctx = runner->vmContext;
++    if (ctx->dataWin->gen8.name == nullptr || strcmp(ctx->dataWin->gen8.name, "wohgame") != 0) return;
++    ptrdiff_t slot = shgeti(ctx->varNameMap, "achiev");
++    if (slot < 0 || ctx->globalScopeInstance == nullptr) return;
++    RValue table = Instance_getSelfVar((Instance*) ctx->globalScopeInstance, ctx->varNameMap[slot].value);
++    if (table.type != RVALUE_ARRAY) return;
++    repeat(trophyCount, i) {
++        if (trophies[i].sent) continue;
++        RValue row = GMLArray_getOnArrayRef(&table, trophies[i].row);
++        RValue value = GMLArray_getOnArrayRef(&row, trophies[i].column);
++        if (value.type != RVALUE_STRING || !isEarned(value.string)) continue;
++        trophies[i].sent = true;
++#ifdef PLATFORM_VITA
++        // Scripted test runs only report: the system never takes a trophy back.
++        if (getenv("BS_INPUT_SCRIPT") == nullptr) VitaTrophies_unlock(trophies[i].id);
++        else
++#endif
++        logInfo("TROPHY %d earned (%d,%d) at frame %d\n", trophies[i].id, trophies[i].row, trophies[i].column, runner->frameCount);
++    }
++}
+diff --git a/src/trophies.h b/src/trophies.h
+new file mode 100644
+index 0000000..1637914
+--- /dev/null
++++ b/src/trophies.h
+@@ -0,0 +1,21 @@
++#ifndef _BS_TROPHIES_H_
++#define _BS_TROPHIES_H_
++
++#include "runner.h"
++
++// World of Horror keeps its achievements in global.achiev[row][column]: "" = not earned, "yes" = earned in this run, a
++// four-digit code once the run has ended. Trophies_frame looks at the table twice a second, so no game code has to change
++// and achievements that a save already has are caught up. Does nothing without a trophies.txt (tools/make_trophies.py).
++void Trophies_frame(Runner* runner);
++
++#ifdef PLATFORM_VITA
++// vita/np_trophies.c
++void VitaTrophies_start(const char* commId); // shows the system's setup dialog, which installs the set the first time
++bool VitaTrophies_ready(void);
++void VitaTrophies_unlock(int32_t id);        // returns at once; asking again for an earned one is fine
++#endif
++
++// Reads trophies.txt; false when the app has none. The id is what the set is registered under.
++bool Trophies_load(const char* path, char commId[16]);
++
++#endif
+diff --git a/src/vita/gxm_viewport.c b/src/vita/gxm_viewport.c
+new file mode 100644
+index 0000000..57de7d2
+--- /dev/null
++++ b/src/vita/gxm_viewport.c
+@@ -0,0 +1,6 @@
++// vitaGL (SOFTFP_ABI=1) moves the viewport's floats into s0-s5 and then calls sceGxmSetViewport. In this softfp SDK that name
++// is itself a wrapper that moves them again, from registers vitaGL has already overwritten, which leaves a 1-pixel viewport.
++// The linker (--wrap=sceGxmSetViewport) sends vitaGL's call here instead, and this goes straight to the system function.
++__attribute__((naked, used)) void __wrap_sceGxmSetViewport(void) {
++    __asm__ volatile("b __vita_softfp_target_sceGxmSetViewport\n");
++}
+diff --git a/src/vita/log.c b/src/vita/log.c
+index 0116544..d4c05c1 100644
+--- a/src/vita/log.c
++++ b/src/vita/log.c
+@@ -1,28 +1,80 @@
++#include <stdbool.h>
++#include <stdint.h>
+ #include <stdio.h>
++#include <string.h>
++#include <psp2/io/fcntl.h>
++#include <psp2/kernel/processmgr.h>
++#include <psp2/kernel/threadmgr.h>
+ #include <psp2/kernel/clib.h>
+ 
+ #include "log.h"
+ 
+-void platformLog(const logType type, const char *format, va_list va) {
+-    const char* colourPrefix = ANSI_COLOUR_CODE_RESET;
+-    const char* textPrefix = "";
+-    switch (type) {
+-        case LOG_TYPE_NORMAL:
+-            break;
+-        case LOG_TYPE_WARNING:
+-            colourPrefix = ANSI_COLOUR_CODE_BOLD_YELLOW;
+-            textPrefix = "Warning: ";
+-            break;
+-        case LOG_TYPE_ERROR:
+-            colourPrefix = ANSI_COLOUR_CODE_BOLD_RED;
+-            textPrefix = "Error: ";
+-            break;
+-        case LOG_TYPE_DEBUG:
+-            colourPrefix = ANSI_COLOUR_CODE_BOLD_PURPLE;
+-            textPrefix = "Debug: ";
+-            break;
++#define LOG_PATH VITA_DATA_DIR "/bs.log"
++
++static SceUID logFile = -1;
++static uint64_t logOpenedAt;
++static SceUID logMutex = -1; // made by the first line, before there is a second thread
++
++// Closing takes about 15 ms, so it happens at most once a second instead of after every line.
++// A line is given to the system right away; closing is what makes it visible to others.
++void VitaLog_flush(void) {
++    sceKernelLockMutex(logMutex, 1, NULL);
++    if (logFile >= 0 && sceKernelGetProcessTimeWide() - logOpenedAt >= 1000000) {
++        sceIoClose(logFile);
++        logFile = -1;
++    }
++    sceKernelUnlockMutex(logMutex, 1);
++}
++
++// 1.2 prints the same dozen lines every frame on some screens (custom mysteries), which halved the frame rate.
++// A line that was printed less than a second ago is left out. Call with the lock held.
++static bool isRepeated(const char* line) {
++    static struct { uint32_t hash; uint64_t time; } recent[64];
++    static uint32_t next = 0;
++    uint32_t hash = 2166136261u;
++    for (const char* c = line; *c != '\0'; c++) hash = (hash ^ (uint8_t) *c) * 16777619u;
++    uint64_t now = sceKernelGetProcessTimeWide();
++    for (uint32_t i = 0; i < 64; i++) {
++        if (recent[i].time == 0 || recent[i].hash != hash) continue;
++        bool repeated = now - recent[i].time < 1000000;
++        recent[i].time = now;
++        return repeated;
++    }
++    recent[next].hash = hash;
++    recent[next].time = now;
++    next = (next + 1) % 64;
++    return false;
++}
++
++// Everything else goes to the debug console and to LOG_PATH, which is rewritten on every start.
++void platformLog(const logType type, const char* format, va_list va) {
++    static bool opened = false;
++    const char* prefix = type == LOG_TYPE_WARNING ? "Warning: " : type == LOG_TYPE_ERROR ? "Error: " : type == LOG_TYPE_DEBUG ? "Debug: " : "";
++
++    char line[1024];
++    int used = snprintf(line, sizeof(line), "%s", prefix);
++    vsnprintf(line + used, sizeof(line) - (size_t) used, format, va);
++
++    if (logMutex < 0) logMutex = sceKernelCreateMutex("log", SCE_KERNEL_MUTEX_ATTR_RECURSIVE, 0, NULL);
++    sceKernelLockMutex(logMutex, 1, NULL);
++    if (type != LOG_TYPE_ERROR && strncmp(line, "Game: ", 6) == 0 && isRepeated(line)) {
++        sceKernelUnlockMutex(logMutex, 1);
++        return;
+     }
++    sceClibPrintf("%s", line);
++
++    // Boot timing: milliseconds since the app started.
++    uint64_t now = sceKernelGetProcessTimeWide() / 1000;
++    size_t length = strlen(line);
++    if (now < 90000 && length > 0 && length < sizeof(line) - 20 && line[length - 1] == '\n')
++        snprintf(line + length - 1, sizeof(line) - length + 1, " @%llu\n", (unsigned long long) now);
+ 
+-    sceClibPrintf("%s%s%s", colourPrefix, textPrefix, ANSI_COLOUR_CODE_RESET);
+-    sceClibVprintf(format, va);
++    VitaLog_flush();
++    if (logFile < 0) {
++        logFile = sceIoOpen(LOG_PATH, SCE_O_WRONLY | SCE_O_CREAT | (opened ? SCE_O_APPEND : SCE_O_TRUNC), 0666);
++        logOpenedAt = sceKernelGetProcessTimeWide();
++        opened = true;
++    }
++    if (logFile >= 0) sceIoWrite(logFile, line, strlen(line));
++    sceKernelUnlockMutex(logMutex, 1);
+ }
+diff --git a/src/vita/main.c b/src/vita/main.c
+index 98330c3..a061faa 100644
+--- a/src/vita/main.c
++++ b/src/vita/main.c
+@@ -1,57 +1,175 @@
+ #include <loop.h>
+-#include <vitaGL.h>
++#include <malloc.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <psp2/ctrl.h>
++#include <psp2/common_dialog.h>
++#include <psp2/io/stat.h>
++#include <psp2/kernel/processmgr.h>
++#include <psp2/kernel/threadmgr.h>
++#include <psp2/message_dialog.h>
++#include <psp2/power.h>
++#include <vitaGL.h>
++
++#include "stb_ds.h"
++#include "data_win.h"
++#include "log.h"
++#include "trophies.h"
+ 
+-/* For SDL_main */
+-#if defined(USE_SDL1)
+-#include <SDL/SDL_main.h>
+-#elif defined(USE_SDL2)
+-#include <SDL2/SDL_main.h>
+-#elif defined(USE_SDL3)
+-#include <SDL3/SDL_main.h>
+-#endif
++#define DATA_DIR VITA_DATA_DIR
++#define PACKAGED_DATA "app0:game/data.win" // only in a VPK that holds the whole game
+ 
+-int main(int argc, char* argv[]) {
+-    (void)argc;
+-    setbuf(stderr, NULL);
+-    setbuf(stdout, NULL);
++// The rest of the memory goes to vitaGL, which needs 144 MB when all nine texture pages are loaded.
++int _newlib_heap_size_user = 128 * 1024 * 1024;
++unsigned int sceUserMainThreadStackSize = 4 * 1024 * 1024;
++
++// Optional test control: shots.txt lists frames to save as shot_<frame>.png, input.txt scripted input, and exit.txt the last frame.
++static void readTestFiles(CommandLineArgs* args) {
++    int frame;
++    FILE* f = fopen(DATA_DIR "/shots.txt", "r");
++    if (f != NULL) {
++        while (fscanf(f, "%d", &frame) == 1) hmput(args->screenshotFrames, frame, true);
++        fclose(f);
++        args->screenshotPattern = DATA_DIR "/shot_%d.png";
++    }
++    // diag.txt: also save every surface at those frames, and draw test shapes over them.
++    f = fopen(DATA_DIR "/diag.txt", "r");
++    if (f != NULL) {
++        fclose(f);
++        setenv("BS_DIAG", "1", 1);
++        for (int i = 0; i < hmlen(args->screenshotFrames); i++) hmput(args->screenshotSurfacesFrames, args->screenshotFrames[i].key, true);
++        args->screenshotSurfacesPattern = DATA_DIR "/shot_%d_s%d.png";
++    }
++    f = fopen(DATA_DIR "/exit.txt", "r");
++    if (f != NULL) {
++        if (fscanf(f, "%d", &frame) == 1) args->exitAtFrame = frame;
++        fclose(f);
++    }
++    f = fopen(DATA_DIR "/allpages.txt", "r");
++    if (f != NULL) {
++        fclose(f);
++        setenv("BS_ALL_PAGES", "1", 1);
++    }
++    f = fopen(DATA_DIR "/profile.txt", "r");
++    if (f != NULL) {
++        if (fscanf(f, "%d", &frame) == 1) args->profilerFramesBetween = frame;
++        fclose(f);
++    }
++    f = fopen(DATA_DIR "/input.txt", "r");
++    if (f != NULL) {
++        fclose(f);
++        setenv("BS_INPUT_SCRIPT", DATA_DIR "/input.txt", 1);
++        args->saveFolder = DATA_DIR "/save_test"; // scripted runs leave the player's own saves alone
++        args->hasSeed = true;
++        args->seed = 1;
++    }
++}
+ 
++static void startGraphics(void) {
+     vglSetSemanticBindingMode(VGL_MODE_POSTPONED);
+     vglSetupGarbageCollector(127, 0x20000);
+     vglUseTripleBuffering(GL_FALSE);
+-    vglSetCircularPoolSize(128 * 1024 * 1024);
+-    vglSetupRenderTargetScenesNum(2, 1);
++    vglSetCircularPoolSize(24 * 1024 * 1024);
+     vglSetParamBufferSize(6 * 1024 * 1024);
+-    vglSetShaderCachePath("ux0:data/butterscotch/shader_cache");
+-    vglInitWithCustomThreshold(0, 960, 544, 8 * 1024 * 1024, 0, 0, 0, SCE_GXM_MULTISAMPLE_NONE);
++    // The last size stays free for the system's dialogs; without it the trophy setup fails with 0x800204C4.
++    vglInitWithCustomThreshold(0, 960, 544, 16 * 1024 * 1024, 0, 0, 0x8C6000, SCE_GXM_MULTISAMPLE_NONE);
++    logInfo("Vita: graphics ready\n");
++}
+ 
+-    sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
++// OpenAL takes the records of its sound buffers from vitaGL's memory for system dialogs, all of which stays reserved above,
++// so every sound failed with AL_OUT_OF_MEMORY. They come from the normal heap instead (-Wl,--wrap in CMakeLists.txt).
++void* __wrap_al_calloc_buffer_batch(size_t alignment, size_t size) {
++    void* batch = memalign(alignment, size);
++    if (batch != NULL) memset(batch, 0, size);
++    return batch;
++}
+ 
+-    CommandLineArgs args = {0};
++void __wrap_al_free_buffer_batch(void* batch) {
++    free(batch);
++}
++
++typedef struct { const char* path; DataWinParserOptions options; DataWin* result; } ParseJob;
+ 
++static int parseThread(MAYBE_UNUSED SceSize size, void* arg) {
++    ParseJob* job = *(ParseJob**) arg;
++    job->result = DataWin_parse(job->path, job->options);
++    return sceKernelExitThread(0);
++}
++
++// Reads data.win while vitaGL starts: the system needs about 3 seconds to clear the memory for the graphics.
++DataWin* VitaBoot_parse(const char* path, DataWinParserOptions options) {
++    static bool started = false;
++    if (started) return DataWin_parse(path, options);
++    started = true;
++    ParseJob job = { path, options, NULL };
++    ParseJob* arg = &job;
++    SceUID thread = sceKernelCreateThread("data.win", parseThread, 0x10000100, 1024 * 1024, 0, 0, NULL);
++    bool running = thread >= 0 && sceKernelStartThread(thread, sizeof(arg), &arg) >= 0;
++    startGraphics();
++    char commId[16];
++    if (Trophies_load("app0:trophies.txt", commId)) VitaTrophies_start(commId);
++    if (running) sceKernelWaitThreadEnd(thread, NULL, NULL);
++    else job.result = DataWin_parse(path, options);
++    if (thread >= 0) sceKernelDeleteThread(thread);
++    return job.result;
++}
++
++// The public VPK holds no game files, so say what is missing instead of closing without a word.
++static void showMissingData(void) {
++    logError("No game data: %s was not found\n", DATA_DIR "/data.win");
++    startGraphics();
++    SceMsgDialogUserMessageParam message;
++    memset(&message, 0, sizeof(message));
++    message.buttonType = SCE_MSG_DIALOG_BUTTON_TYPE_OK;
++    message.msg = (const SceChar8*) "The game data was not found.\n\nMake it from your own PC copy of the game with the patcher, then copy it to\n" DATA_DIR "/";
++    SceMsgDialogParam param;
++    sceMsgDialogParamInit(&param);
++    param.mode = SCE_MSG_DIALOG_MODE_USER_MSG;
++    param.userMsgParam = &message;
++    int code = sceMsgDialogInit(&param);
++    if (code < 0) {
++        logError("The message could not be shown: 0x%08X\n", (unsigned) code);
++        return;
++    }
++    while (sceMsgDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING) {
++        glClear(GL_COLOR_BUFFER_BIT);
++        vglSwapBuffers(GL_TRUE);
++    }
++    sceMsgDialogTerm();
++}
++
++int main(MAYBE_UNUSED int argc, char* argv[]) {
++    // Saves, the log and compiled shaders always go here. With the game inside the VPK nobody has made these folders yet.
++    sceIoMkdir("ux0:data", 0777);
++    sceIoMkdir(DATA_DIR, 0777);
++    sceIoMkdir(DATA_DIR "/save", 0777);
++    sceIoMkdir(DATA_DIR "/mods", 0777);
++    SceIoStat packaged;
++    bool isPackaged = sceIoGetstat(PACKAGED_DATA, &packaged) >= 0;
++    logInfo("Vita: started, game data in %s\n", isPackaged ? "the VPK" : DATA_DIR);
++    SceIoStat external;
++    if (!isPackaged && sceIoGetstat(DATA_DIR "/data.win", &external) < 0) {
++        showMissingData();
++        sceKernelExitProcess(0);
++    }
++    scePowerSetArmClockFrequency(444);
++    scePowerSetBusClockFrequency(222);
++    scePowerSetGpuClockFrequency(222);
++    scePowerSetGpuXbarClockFrequency(166);
++
++    CommandLineArgs args = {0};
+     args.exitAtFrame = -1;
+-#ifdef ENABLE_VM_TRACING
+-    args.traceBytecodeAfterFrame = 0;
+-#endif
+     args.speedMultiplier = 1.0;
+-    args.fastForwardSpeed = 0.0;
+     args.osType = OS_WINDOWS;
+-    args.profilerFramesBetween = 0;
+     args.loadType = DATAWINLOADTYPE_LOAD_PER_CHUNK;
+     args.lazyRooms = true;
+     args.lazyTextures = true;
+     args.lazyAudio = true;
+-#if defined(ENABLE_MODERN_GL)
+     args.renderer = MODERN_GL;
+-#elif defined(ENABLE_LEGACY_GL)
+-    args.renderer = LEGACY_GL;
+-#else
+-    args.renderer = SOFTWARE;
+-#endif
+-    args.dataWinPath = "ux0:data/butterscotch/data.win";
+-    args.saveFolder = "ux0:data/butterscotch";
+-
+-    int ret = loop(args, argv[0]);
+-    freeCommandLineArgs(&args);
+-    return ret;
++    args.dataWinPath = isPackaged ? PACKAGED_DATA : DATA_DIR "/data.win";
++    args.saveFolder = DATA_DIR "/save";
++    readTestFiles(&args);
++
++    return loop(args, argv[0]);
+ }
+diff --git a/src/vita/np_trophies.c b/src/vita/np_trophies.c
+new file mode 100644
+index 0000000..0120e8e
+--- /dev/null
++++ b/src/vita/np_trophies.c
+@@ -0,0 +1,122 @@
++#include "trophies.h"
++#include "log.h"
++
++#include <string.h>
++#include <psp2/common_dialog.h>
++#include <psp2/kernel/threadmgr.h>
++#include <psp2/np/common.h>
++#include <psp2/sysmodule.h>
++#include <vitaGL.h>
++
++// Trophies through the system's own library. The set is unsigned, so the Vita needs the NoTrpDrm plugin; without it (or if
++// anything else fails) the log says why and the game runs without trophies.
++// The SDK has the library but no header for it; these are the declarations YoYo Loader (Rinnegatamante, MIT) uses.
++typedef struct {
++    int sdkVersion;
++    SceCommonDialogParam commonParam;
++    int context;
++    int options;
++    uint8_t reserved[128];
++} SceNpTrophySetupDialogParam;
++typedef struct { int result; uint8_t reserved[128]; } SceNpTrophySetupDialogResult;
++typedef struct { uint32_t bits[4]; } SceNpTrophyFlags;
++
++int sceNpTrophyInit(void* options);
++int sceNpTrophyCreateContext(int* context, const SceNpCommunicationId* id, const SceNpCommunicationSignature* signature, uint64_t options);
++int sceNpTrophySetupDialogInit(SceNpTrophySetupDialogParam* param);
++SceCommonDialogStatus sceNpTrophySetupDialogGetStatus(void);
++int sceNpTrophySetupDialogGetResult(SceNpTrophySetupDialogResult* result);
++int sceNpTrophySetupDialogTerm(void);
++int sceNpTrophyCreateHandle(int* handle);
++int sceNpTrophyDestroyHandle(int handle);
++int sceNpTrophyUnlockTrophy(int context, int handle, int id, int* platinumId);
++int sceNpTrophyGetTrophyUnlockState(int context, int handle, SceNpTrophyFlags* flags, uint32_t* count);
++
++#define ALREADY_UNLOCKED ((int) 0x8055160F)
++
++static int context = -1;
++static volatile bool ready = false;
++static SceNpTrophyFlags earned;
++static SceUID wake = -1;
++static volatile uint32_t wanted[4]; // set by the game, cleared by the worker
++
++static bool failed(const char* step, int code) {
++    if (code >= 0) return false;
++    logError("TROPHY off: %s returned 0x%08X%s\n", step, (unsigned) code,
++        code == (int) 0x8055160C || code == (int) 0x80551617 ? " (is the NoTrpDrm plugin on?)" : "");
++    return true;
++}
++
++// Unlocking writes to the memory card and can take a while, so it has its own thread.
++static int worker(MAYBE_UNUSED SceSize size, MAYBE_UNUSED void* arg) {
++    while (true) {
++        sceKernelWaitSema(wake, 1, NULL);
++        for (int id = 1; id < 128; id++) {
++            uint32_t bit = 1u << (id & 31);
++            if (!(__atomic_fetch_and(&wanted[id >> 5], ~bit, __ATOMIC_SEQ_CST) & bit)) continue;
++            int handle = -1, platinum = -1;
++            int result = sceNpTrophyCreateHandle(&handle);
++            if (result >= 0) {
++                result = sceNpTrophyUnlockTrophy(context, handle, id, &platinum);
++                sceNpTrophyDestroyHandle(handle);
++            }
++            if (result >= 0) logInfo("TROPHY %d unlocked%s\n", id, platinum >= 0 ? ", and the platinum" : "");
++            else if (result != ALREADY_UNLOCKED) logError("TROPHY %d not unlocked: 0x%08X\n", id, (unsigned) result); // tried again at the next start
++        }
++    }
++    return 0;
++}
++
++void VitaTrophies_start(const char* commId) {
++    SceNpCommunicationId id;
++    static const SceNpCommunicationSignature signature = { { 0xB9, 0xDD, 0xE1, 0x3B, 0x01, 0x00 } };
++    if (strlen(commId) != 12) return;
++    memset(&id, 0, sizeof(id));
++    memcpy(id.data, commId, 9);
++    id.num = (SceUChar8) ((commId[10] - '0') * 10 + commId[11] - '0');
++
++    if (failed("loading the library", sceSysmoduleLoadModule(SCE_SYSMODULE_NP_TROPHY))) return;
++    if (failed("sceNpTrophyInit", sceNpTrophyInit(NULL))) return;
++    if (failed("sceNpTrophyCreateContext", sceNpTrophyCreateContext(&context, &id, &signature, 0))) return;
++
++    SceNpTrophySetupDialogParam param;
++    memset(&param, 0, sizeof(param));
++    _sceCommonDialogSetMagicNumber(&param.commonParam);
++    param.sdkVersion = PSP2_SDK_VERSION;
++    param.context = context;
++    if (failed("the setup dialog", sceNpTrophySetupDialogInit(&param))) return;
++    while (sceNpTrophySetupDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING) {
++        glClear(GL_COLOR_BUFFER_BIT);
++        vglSwapBuffers(GL_TRUE);
++    }
++    SceNpTrophySetupDialogResult result;
++    memset(&result, 0, sizeof(result));
++    int code = sceNpTrophySetupDialogGetResult(&result);
++    sceNpTrophySetupDialogTerm();
++    if (failed("the setup dialog's end", code) || failed("the setup", result.result)) return;
++
++    int handle = -1;
++    uint32_t count = 0;
++    if (failed("sceNpTrophyCreateHandle", sceNpTrophyCreateHandle(&handle))) return;
++    code = sceNpTrophyGetTrophyUnlockState(context, handle, &earned, &count);
++    sceNpTrophyDestroyHandle(handle);
++    if (failed("reading the earned trophies", code)) return;
++
++    wake = sceKernelCreateSema("trophies", 0, 0, 128, NULL);
++    SceUID thread = sceKernelCreateThread("trophies", worker, 0x10000100, 64 * 1024, 0, 0, NULL);
++    if (failed("the thread", wake < 0 ? wake : thread) || failed("starting the thread", sceKernelStartThread(thread, 0, NULL))) return;
++    int have = 0;
++    for (int i = 0; i < 4; i++) have += __builtin_popcount(earned.bits[i]);
++    logInfo("TROPHY %s ready, %d of %u earned, setup result %d\n", commId, have, (unsigned) count, result.result);
++    ready = true;
++}
++
++bool VitaTrophies_ready(void) { return ready; }
++
++void VitaTrophies_unlock(int32_t id) {
++    uint32_t bit = 1u << (id & 31);
++    if (!ready || id <= 0 || id >= 128 || (earned.bits[id >> 5] & bit)) return;
++    earned.bits[id >> 5] |= bit;
++    __atomic_fetch_or(&wanted[id >> 5], bit, __ATOMIC_SEQ_CST);
++    sceKernelSignalSema(wake, 1);
++}
+diff --git a/src/vita/vita_textures.c b/src/vita/vita_textures.c
+index 6daa335..543fdd7 100644
+--- a/src/vita/vita_textures.c
++++ b/src/vita/vita_textures.c
+@@ -6,6 +6,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <psp2/kernel/clib.h>
++#include <zlib.h>
+ 
+ static FILE* vitaTexBinF = NULL;
+ static int pageCount = 0;
+@@ -15,6 +16,229 @@ static int* pageSizes = NULL;
+ static const uint8_t PNG_SIGNATURE[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};  
+ static bool vitaUsingTexBin = false;
+ 
++// 8-bit paletted pages written by tools/bs_textures.py: swizzled indices behind a 256-entry palette, zlib-compressed.
++typedef struct { uint32_t width, height, packedSize, offset; } PalettedPage;
++static PalettedPage* palettedPages = NULL;
++
++// The game's palette sprites, kept with their exact colours ("WP9" files only). Their place on the page is empty.
++typedef struct { uint32_t page, x, y, width, height; } PaletteRect;
++static PaletteRect* paletteRects = NULL;
++static uint32_t** paletteRectColors = NULL;
++static uint32_t paletteRectCount = 0;
++static int swapTolerance = 1; // squared distance in 8-bit steps
++
++// Loaded pages keep a copy of their own palette, and GPU copies of it recoloured for each palette the game has used.
++#define MAX_SWAPS 64
++typedef struct { uint8_t* indices; uint32_t stride; /* 0 = swizzled */ uint8_t* gpuPalette; uint32_t colors[256]; uint32_t currentKey; uint32_t swapCount; uint32_t swapKeys[MAX_SWAPS]; void* swaps[MAX_SWAPS]; } LoadedPage;
++static LoadedPage* loadedPages = NULL;
++static int loadedPageCount = 0;
++#define PALETTE_BYTES 1024
++#define CHUNK_BYTES (256 * 1024)
++
++#define KEEP_FREE (40u * 1024 * 1024)
++
++// Pages fill main memory first. Once that gets low they go to video memory, so that both keep some room.
++static void* allocPage(uint32_t size) {
++    void* memory = NULL;
++    if (vglMemFree(VGL_MEM_RAM) < KEEP_FREE + size && vglMemFree(VGL_MEM_VRAM) > KEEP_FREE + size) memory = vglAlloc(size, VGL_MEM_VRAM);
++    return memory != NULL ? memory : vglForceAlloc(size);
++}
++
++static bool loadPalettedPage(int pageIdx, int* outWidth, int* outHeight) {
++    PalettedPage* page = &palettedPages[pageIdx];
++    uint32_t pixels = page->width * page->height;
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++    SceGxmTexture* texture = vglGetGxmTexture(GL_TEXTURE_2D);
++
++    uint8_t* memory = (uint8_t*) allocPage(pixels + PALETTE_BYTES + SCE_GXM_PALETTE_ALIGNMENT);
++    uint8_t* in = (uint8_t*) malloc(CHUNK_BYTES);
++    uint8_t* out = (uint8_t*) malloc(CHUNK_BYTES);
++    z_stream z;
++    memset(&z, 0, sizeof(z));
++    if (memory == NULL || in == NULL || out == NULL || inflateInit(&z) != Z_OK) {
++        logError("Texture page %d: out of memory\n", pageIdx);
++        if (memory != NULL) vglFree(memory);
++        free(in);
++        free(out);
++        return false;
++    }
++    uint8_t* palette = (uint8_t*) (((uintptr_t) memory + pixels + SCE_GXM_PALETTE_ALIGNMENT - 1) & ~(uintptr_t) (SCE_GXM_PALETTE_ALIGNMENT - 1));
++
++    // inflate() reads back what it wrote, which is slow in GPU memory, so it goes through a cached chunk.
++    uint32_t packedLeft = page->packedSize, done = 0, total = pixels + PALETTE_BYTES;
++    fseek(vitaTexBinF, page->offset, SEEK_SET);
++    int state = Z_OK;
++    while (state == Z_OK && done < total) {
++        z.next_out = out;
++        z.avail_out = CHUNK_BYTES;
++        while (z.avail_out > 0 && state == Z_OK) {
++            if (z.avail_in == 0) {
++                if (packedLeft == 0) break;
++                uint32_t want = packedLeft < CHUNK_BYTES ? packedLeft : CHUNK_BYTES;
++                z.avail_in = fread(in, 1, want, vitaTexBinF);
++                z.next_in = in;
++                if (z.avail_in == 0) break;
++                packedLeft -= z.avail_in;
++            }
++            state = inflate(&z, Z_NO_FLUSH);
++        }
++        uint32_t got = CHUNK_BYTES - z.avail_out, skip = 0;
++        if (got == 0 || done + got > total) break;
++        if (done == 0) {
++            memcpy(palette, out, PALETTE_BYTES);
++            skip = PALETTE_BYTES;
++        }
++        sceClibMemcpy(memory + done + skip - PALETTE_BYTES, out + skip, got - skip);
++        done += got;
++    }
++    inflateEnd(&z);
++    free(in);
++    free(out);
++    if (done != total) {
++        logError("Texture page %d: damaged data (%u of %u bytes, zlib %d)\n", pageIdx, done, total, state);
++        vglFree(memory);
++        return false;
++    }
++
++    vglFree(vglGetTexDataPointer(GL_TEXTURE_2D));
++    sceGxmTextureInitSwizzled(texture, memory, SCE_GXM_TEXTURE_FORMAT_P8_ABGR, page->width, page->height, 0);
++    sceGxmTextureSetPalette(texture, palette);
++    LoadedPage* loaded = &loadedPages[pageIdx];
++    loaded->indices = memory;
++    loaded->gpuPalette = palette;
++    memcpy(loaded->colors, palette, PALETTE_BYTES);
++    vglOverloadTexDataPointer(GL_TEXTURE_2D, memory);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
++    *outWidth = (int) page->width;
++    *outHeight = (int) page->height;
++    return true;
++}
++
++bool VitaTextures_HasPalette(int pageIdx) { return pageIdx < loadedPageCount && loadedPages[pageIdx].indices != NULL; }
++
++// Gives every pixel its place in a palette of up to 256 colours. "drop" low bits of each channel are ignored when comparing,
++// but the palette keeps the first real colour of each group, so the game's palette swap still recognises it.
++static bool findColors(const uint32_t* pixels, uint32_t count, int drop, uint32_t* palette, uint8_t* indices) {
++    uint32_t mask = 0x01010101u * (uint8_t) (0xFF << drop), used = 0, keys[1024];
++    int16_t slots[1024];
++    memset(slots, -1, sizeof(slots));
++    for (uint32_t i = 0; i < count; i++) {
++        uint32_t key = pixels[i] & mask, at = (key * 2654435761u) >> 22;
++        while (slots[at] >= 0 && keys[at] != key) at = (at + 1) & 1023;
++        if (slots[at] < 0) {
++            if (used == 256) return false;
++            keys[at] = key;
++            slots[at] = (int16_t) used;
++            palette[used++] = pixels[i];
++        }
++        indices[i] = (uint8_t) slots[at];
++    }
++    return true;
++}
++
++bool VitaTextures_LoadPixels(int pageIdx, const uint8_t* rgba, int width, int height) {
++    uint32_t count = (uint32_t) width * height, stride = ((uint32_t) width + 7) & ~7u, bytes = stride * height;
++    uint32_t colors[256];
++    memset(colors, 0, sizeof(colors));
++    uint8_t* indices = (uint8_t*) malloc(count);
++    if (indices == NULL) return false;
++    int drop = 0;
++    while (drop < 7 && !findColors((const uint32_t*) rgba, count, drop, colors, indices)) drop++;
++    uint8_t* memory = drop < 7 ? (uint8_t*) allocPage(bytes + PALETTE_BYTES + SCE_GXM_PALETTE_ALIGNMENT) : NULL;
++    if (memory == NULL) {
++        free(indices);
++        return false;
++    }
++    for (int y = 0; y < height; y++) sceClibMemcpy(memory + y * stride, indices + y * width, width);
++    free(indices);
++    uint8_t* palette = (uint8_t*) (((uintptr_t) memory + bytes + SCE_GXM_PALETTE_ALIGNMENT - 1) & ~(uintptr_t) (SCE_GXM_PALETTE_ALIGNMENT - 1));
++    memcpy(palette, colors, PALETTE_BYTES);
++
++    if (pageIdx >= loadedPageCount) {
++        loadedPages = (LoadedPage*) safeRealloc(loadedPages, (pageIdx + 1) * sizeof(LoadedPage));
++        memset(loadedPages + loadedPageCount, 0, (pageIdx + 1 - loadedPageCount) * sizeof(LoadedPage));
++        loadedPageCount = pageIdx + 1;
++    }
++    LoadedPage* loaded = &loadedPages[pageIdx];
++    memset(loaded, 0, sizeof(*loaded));
++    loaded->indices = memory;
++    loaded->stride = stride;
++    loaded->gpuPalette = palette;
++    memcpy(loaded->colors, colors, PALETTE_BYTES);
++
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++    SceGxmTexture* texture = vglGetGxmTexture(GL_TEXTURE_2D);
++    vglFree(vglGetTexDataPointer(GL_TEXTURE_2D));
++    sceGxmTextureInitLinear(texture, memory, SCE_GXM_TEXTURE_FORMAT_P8_ABGR, width, height, 0);
++    sceGxmTextureSetPalette(texture, palette);
++    vglOverloadTexDataPointer(GL_TEXTURE_2D, memory);
++    return true;
++}
++
++// The texture and its own palette are freed with the GL texture.
++void VitaTextures_ForgetPage(int pageIdx) {
++    if (!VitaTextures_HasPalette(pageIdx)) return;
++    LoadedPage* page = &loadedPages[pageIdx];
++    glFinish();
++    for (uint32_t i = 0; i < page->swapCount; i++) vglFree(page->swaps[i]);
++    memset(page, 0, sizeof(*page));
++}
++
++uint8_t VitaTextures_PageAlpha(int pageIdx, uint32_t x, uint32_t y) {
++    return (uint8_t) (VitaTextures_PageColor(pageIdx, x, y) >> 24);
++}
++
++uint32_t VitaTextures_PageColor(int pageIdx, uint32_t x, uint32_t y) {
++    for (uint32_t i = 0; i < paletteRectCount; i++) {
++        PaletteRect* r = &paletteRects[i];
++        if (r->page == (uint32_t) pageIdx && x - r->x < r->width && y - r->y < r->height) return paletteRectColors[i][(y - r->y) * r->width + x - r->x];
++    }
++    LoadedPage* page = &loadedPages[pageIdx];
++    if (page->stride != 0) return page->colors[page->indices[y * page->stride + x]];
++    uint32_t at = 0;
++    for (uint32_t bit = 0; bit < 16; bit++) at |= ((y >> bit) & 1) << (2 * bit) | ((x >> bit) & 1) << (2 * bit + 1);
++    return page->colors[page->indices[at]];
++}
++
++// Points the texture bound to the active unit at its own palette (key 0), or at a copy where each colour within
++// shd_pal_swapper's tolerance of from[i] is replaced by to[i].
++bool VitaTextures_SelectPalette(int pageIdx, uint32_t key, const uint32_t* from, const uint32_t* to, uint32_t count) {
++    LoadedPage* page = &loadedPages[pageIdx];
++    if (page->currentKey == key) return true;
++    void* palette = NULL;
++    if (key == 0) palette = page->gpuPalette;
++    for (uint32_t i = 0; palette == NULL && i < page->swapCount; i++) if (page->swapKeys[i] == key) palette = page->swaps[i];
++    if (palette == NULL) {
++        if (page->swapCount == MAX_SWAPS) return false;
++        uint32_t colors[256];
++        for (uint32_t c = 0; c < 256; c++) colors[c] = VitaTextures_SwapColor(page->colors[c], from, to, count);
++        palette = vglMemalign(SCE_GXM_PALETTE_ALIGNMENT, PALETTE_BYTES);
++        if (palette == NULL) return false;
++        memcpy(palette, colors, PALETTE_BYTES);
++        page->swapKeys[page->swapCount] = key;
++        page->swaps[page->swapCount++] = palette;
++    }
++    sceGxmTextureSetPalette(vglGetGxmTexture(GL_TEXTURE_2D), palette);
++    page->currentKey = key;
++    return true;
++}
++
++// "tolerance" is the shader's own number: 0.004 in 0.9.84, 0.1 in 1.2.
++void VitaTextures_SetSwapTolerance(float tolerance) { swapTolerance = (int) (tolerance * tolerance * 255.0f * 255.0f); }
++
++uint32_t VitaTextures_SwapColor(uint32_t color, const uint32_t* from, const uint32_t* to, uint32_t count) {
++    for (uint32_t i = 0; i < count; i++) {
++        int distance = 0;
++        for (int shift = 0; shift < 32; shift += 8) {
++            int d = (int) ((color >> shift) & 255) - (int) ((from[i] >> shift) & 255);
++            distance += d * d;
++        }
++        if (distance <= swapTolerance) return to[i];
++    }
++    return color;
++}
++
+ bool isPNG(FILE *f) {
+     if (!f) return false;
+     uint8_t header[8];
+@@ -23,6 +247,7 @@ bool isPNG(FILE *f) {
+     return memcmp(header, PNG_SIGNATURE, 8) == 0;
+ }
+ 
++bool VitaTextures_IsPaletted() { return palettedPages != NULL; }
+ bool VitaTextures_Active() { return vitaUsingTexBin; }
+ uint32_t VitaTextures_GetPageCount() { return (uint32_t)pageCount; }
+ 
+@@ -32,6 +257,26 @@ bool VitaTextures_Init(FILE *binFile) {
+     vitaTexBinF = binFile;
+ 
+     if (!fread(&pageCount, sizeof(int), 1, vitaTexBinF)) goto fail;
++    bool withPalettes = memcmp(&pageCount, "WP9", 4) == 0;
++    if (withPalettes || memcmp(&pageCount, "WP8", 4) == 0) {
++        if (!fread(&pageCount, sizeof(int), 1, vitaTexBinF)) goto fail;
++        if (withPalettes && !fread(&paletteRectCount, sizeof(uint32_t), 1, vitaTexBinF)) goto fail;
++        palettedPages = (PalettedPage*) safeMalloc(pageCount * sizeof(PalettedPage));
++        loadedPages = (LoadedPage*) safeCalloc(pageCount, sizeof(LoadedPage));
++        loadedPageCount = pageCount;
++        if (fread(palettedPages, sizeof(PalettedPage), pageCount, vitaTexBinF) != (size_t) pageCount) goto fail;
++        if (paletteRectCount > 0) {
++            paletteRects = (PaletteRect*) safeMalloc(paletteRectCount * sizeof(PaletteRect));
++            paletteRectColors = (uint32_t**) safeCalloc(paletteRectCount, sizeof(uint32_t*));
++            if (fread(paletteRects, sizeof(PaletteRect), paletteRectCount, vitaTexBinF) != paletteRectCount) goto fail;
++            for (uint32_t i = 0; i < paletteRectCount; i++) {
++                size_t pixels = (size_t) paletteRects[i].width * paletteRects[i].height;
++                paletteRectColors[i] = (uint32_t*) safeMalloc(pixels * sizeof(uint32_t));
++                if (fread(paletteRectColors[i], sizeof(uint32_t), pixels, vitaTexBinF) != pixels) goto fail;
++            }
++        }
++        return true;
++    }
+     pageOffsets = (int*)safeMalloc(pageCount * sizeof(int));
+     pageSizes = (int*)safeMalloc(pageCount * sizeof(int));
+ 
+@@ -53,6 +298,7 @@ fail:
+ 
+ bool VitaTextures_LoadPage(int pageIdx, int* outWidth, int* outHeight) {
+     if (!vitaTexBinF) return false;
++    if (palettedPages != NULL) return loadPalettedPage(pageIdx, outWidth, outHeight);
+ 
+     int width, height;
+     uint32_t *ext_data;
+@@ -147,4 +393,12 @@ void VitaTextures_Free() {
+     if (vitaTexBinF) fclose(vitaTexBinF);
+     free(pageSizes);
+     free(pageOffsets);
++    free(palettedPages);
++    palettedPages = NULL;
++    for (uint32_t i = 0; i < paletteRectCount; i++) free(paletteRectColors[i]);
++    free(paletteRectColors);
++    free(paletteRects);
++    paletteRectColors = NULL;
++    paletteRects = NULL;
++    paletteRectCount = 0;
+ }
+diff --git a/src/vita/vita_textures.h b/src/vita/vita_textures.h
+index fa0a3f6..9cf4cff 100644
+--- a/src/vita/vita_textures.h
++++ b/src/vita/vita_textures.h
+@@ -8,6 +8,17 @@
+ 
+ bool VitaTextures_Init(FILE *binFile);
+ bool VitaTextures_LoadPage(int pageIdx, int* outWidth, int* outHeight);
++// Paletted pages only (see tools/bs_textures.py).
++uint32_t VitaTextures_PageColor(int pageIdx, uint32_t x, uint32_t y);
++uint32_t VitaTextures_SwapColor(uint32_t color, const uint32_t* from, const uint32_t* to, uint32_t count);
++void VitaTextures_SetSwapTolerance(float tolerance);
++bool VitaTextures_SelectPalette(int pageIdx, uint32_t key, const uint32_t* from, const uint32_t* to, uint32_t count);
++// sprite_add pictures: makes a paletted texture of the bound one and registers it as page pageIdx.
++bool VitaTextures_LoadPixels(int pageIdx, const uint8_t* rgba, int width, int height);
++void VitaTextures_ForgetPage(int pageIdx);
++bool VitaTextures_HasPalette(int pageIdx);
++bool VitaTextures_IsPaletted();
++uint8_t VitaTextures_PageAlpha(int pageIdx, uint32_t x, uint32_t y);
+ void VitaTextures_Free();
+ uint32_t VitaTextures_GetPageCount();
+ bool VitaTextures_Active();
+diff --git a/src/vm.c b/src/vm.c
+index 71fc079..1b2a916 100644
+--- a/src/vm.c
++++ b/src/vm.c
+@@ -1,4 +1,5 @@
+ #include "vm.h"
++#include "native_scripts.h"
+ #include "vm_builtins.h"
+ #include "instance.h"
+ #include "runner.h"
+@@ -95,6 +96,31 @@ static void logStackPopTrace(VMContext* ctx, RValue val) {
+ }
+ #endif
+ 
++// Pushing a variable only borrows its string, array or struct. Before that variable is overwritten, hand its value to
++// the deepest stack entry (or script argument) that still borrows it, so that it is freed when that entry is popped.
++static void keepStackViews(VMContext* ctx, RValue* slot) {
++    if (!slot->ownsReference) return;
++    if (slot->type != RVALUE_STRING && slot->type != RVALUE_ARRAY && slot->type != RVALUE_STRUCT
++#if IS_WAD17_OR_HIGHER_ENABLED
++        && slot->type != RVALUE_METHOD
++#endif
++    ) return;
++    repeat(ctx->stack.top, i) {
++        RValue* entry = &ctx->stack.slots[i];
++        if (entry->type == slot->type && !entry->ownsReference && entry->string == slot->string) {
++            entry->ownsReference = true;
++            slot->ownsReference = false;
++            return;
++        }
++    }
++}
++
++static void setVar(VMContext* ctx, Instance* inst, int32_t varID, RValue val) {
++    RValue* slot = IntRValueHashMap_findSlot(&inst->selfVars, varID);
++    if (slot != nullptr) keepStackViews(ctx, slot);
++    Instance_setSelfVar(inst, varID, val);
++}
++
+ static inline RValue stackPop(VMContext* ctx) {
+     assert(ctx->stack.top > 0);
+ #ifdef ENABLE_VM_TRACING
+@@ -276,6 +302,7 @@ static GMLArray* VM_arraySetWithCoW(VMContext* ctx, RValue* slot, int32_t index,
+ 
+     // Case 3: Write!
+     GMLArray_growTo(arr, index + 1);
++    keepStackViews(ctx, GMLArray_slot(arr, index));
+     RValue_writeIntoSlotStealingOwnershipOrCopying(GMLArray_slot(arr, index), writeVal);
+     return arr;
+ }
+@@ -451,8 +478,9 @@ static uint32_t resolveLocalSlot(VMContext* ctx, int32_t varID) {
+ 
+     // Grow this frame's localVars window to cover `slot` whether the entry is pre-existing or freshly allocated.
+     // Pre-existing entries can still be past ctx->currentCallFrame->localVarsCount if a nested call to the same code extended the slot map while the outer frame was suspended (the outer frame's localVarCount is captured at call entry and doesn't follow later growth).
+-    if (slot >= ctx->currentCallFrame->localVarsCount) {
+-        assert(ctx->localsTop < VM_LOCALS_STACK_SIZE);
++    while (slot >= ctx->currentCallFrame->localVarsCount) {
++        requireMessage(ctx->localsTop < VM_LOCALS_STACK_SIZE, "too many local variables");
++        ctx->localsStack[ctx->localsTop] = RValue_makeUndefined();
+         ctx->currentCallFrame->localVarsCount += 1;
+         ctx->localsTop += 1;
+     }
+@@ -835,7 +863,7 @@ static void writeSingleInstanceVariable(VMContext* ctx, Instance* inst, Variable
+     }
+ 
+     // Scalar write (Instance_setSelfVar always takes an independent ref; caller still owns "val").
+-    Instance_setSelfVar(inst, varDef->varID, val);
++    setVar(ctx, inst, varDef->varID, val);
+ }
+ 
+ // Force out-of-line so the OP_POP fast path in executeBytecodeInstructions doesn't inline this, because we already have an "optimized" version for common writes
+@@ -853,6 +881,7 @@ static void resolveVariableWrite(VMContext* ctx, int32_t instanceType, uint32_t
+             case INSTANCE_LOCAL: {
+                 uint32_t localSlot = resolveLocalSlot(ctx, varDef->varID);
+                 require(ctx->currentCallFrame->localVarsCount > localSlot);
++                keepStackViews(ctx, &ctx->currentCallFrame->localVars[localSlot]);
+                 RValue_writeIntoSlotStealingOwnershipOrCopying(&ctx->currentCallFrame->localVars[localSlot], val);
+ #ifdef ENABLE_VM_TRACING
+                 VM_checkIfVariableShouldBeTracedAndLog(ctx, "local", nullptr, varDef->name, ctx->currentCallFrame->localVars[localSlot], true, -1, -1, "");
+@@ -866,7 +895,7 @@ static void resolveVariableWrite(VMContext* ctx, int32_t instanceType, uint32_t
+                     inst = ctx->globalScopeInstance;
+ 
+                 if (inst != nullptr) {
+-                    Instance_setSelfVar(inst, varDef->varID, val);
++                    setVar(ctx, inst, varDef->varID, val);
+ #ifdef ENABLE_VM_TRACING
+                     {
+                         RValue written = Instance_getSelfVar(inst, varDef->varID);
+@@ -881,7 +910,7 @@ static void resolveVariableWrite(VMContext* ctx, int32_t instanceType, uint32_t
+             case INSTANCE_OTHER: {
+                 Instance* inst = (Instance*) ctx->currentCallFrame->other;
+                 if (inst != nullptr) {
+-                    Instance_setSelfVar(inst, varDef->varID, val);
++                    setVar(ctx, inst, varDef->varID, val);
+ #ifdef ENABLE_VM_TRACING
+                     {
+                         RValue written = Instance_getSelfVar(inst, varDef->varID);
+@@ -1056,7 +1085,8 @@ static void resolveVariableWrite(VMContext* ctx, int32_t instanceType, uint32_t
+         case INSTANCE_LOCAL: {
+             uint32_t localSlot = resolveLocalSlot(ctx, varDef->varID);
+             require(ctx->currentCallFrame->localVarsCount > localSlot);
+-            RValue_writeIntoSlotStealingOwnershipOrCopying(&ctx->currentCallFrame->localVars[localSlot], val);
++            keepStackViews(ctx, &ctx->currentCallFrame->localVars[localSlot]);
++                RValue_writeIntoSlotStealingOwnershipOrCopying(&ctx->currentCallFrame->localVars[localSlot], val);
+             return;
+         }
+         case INSTANCE_SELF:
+@@ -1066,7 +1096,7 @@ static void resolveVariableWrite(VMContext* ctx, int32_t instanceType, uint32_t
+             Instance* inst = targetInstance;
+             if (instanceType == INSTANCE_GLOBAL)
+                 inst = ctx->globalScopeInstance;
+-            Instance_setSelfVar(inst, varDef->varID, val);
++            setVar(ctx, inst, varDef->varID, val);
+ #ifdef ENABLE_VM_TRACING
+             {
+                 RValue written = Instance_getSelfVar(inst, varDef->varID);
+@@ -3595,6 +3625,7 @@ VMContext* VM_create(DataWin* dataWin) {
+         } else {
+             ptrdiff_t mapIdx = shgeti(ctx->codeIndexByName, (char*) name);
+             ctx->funcCallCache[i].scriptCodeIndex = (mapIdx >= 0) ? ctx->codeIndexByName[mapIdx].value : -1;
++            if (mapIdx >= 0) ctx->funcCallCache[i].builtin = (void*) NativeScripts_find(dataWin, name, ctx->funcCallCache[i].scriptCodeIndex);
+         }
+     }
+     }
+@@ -3666,7 +3697,7 @@ RValue VM_executeCode(VMContext* ctx, int32_t codeIndex, Instance* selfInstance,
+         // It is NOT the "right" localsCount because it may increase during runtime, but for now, this shall do
+         localsCount = IntIntHashMap_count(callFrame.currentCodeLocalsSlotMap);
+     }
+-    assert(ctx->localsTop + localsCount <= VM_LOCALS_STACK_SIZE);
++    requireMessage(ctx->localsTop + localsCount <= VM_LOCALS_STACK_SIZE, "too many local variables");
+     RValue* localVars = &ctx->localsStack[ctx->localsTop];
+     callFrame.localVars = localVars;
+     callFrame.localVarsCount = localsCount;
+diff --git a/src/vm_builtins.c b/src/vm_builtins.c
+index 704942f..fb6df60 100644
+--- a/src/vm_builtins.c
++++ b/src/vm_builtins.c
+@@ -1,4 +1,5 @@
+ #include "vm_builtins.h"
++#include "loop.h"
+ #include "physics/physics.h"
+ #include "video.h"
+ #include "binary_utils.h"
+@@ -5439,8 +5440,12 @@ static RValue builtin_ds_list_set(VMContext* ctx, RValue* args, int32_t argCount
+     int32_t pos = RValue_toInt32(args[1]);
+     DsList* list = dsListGet(runner, id);
+     if (list == nullptr) return RValue_makeUndefined();
+-    if (pos >= 0 && pos < arrlen(list->items)) {
+-        list->items[pos] = RValue_makeIndependent(args[2]);
++    if (pos >= 0) {
++        // Past the end the list grows, as in the native runner; World of Horror loads its mysteries this way.
++        while (arrlen(list->items) <= pos) arrput(list->items, RValue_makeReal(0.0));
++        RValue value = RValue_makeIndependent(args[2]);
++        RValue_free(&list->items[pos]);
++        list->items[pos] = value;
+     }
+     return RValue_makeUndefined();
+ }
+@@ -9400,13 +9405,13 @@ static RValue builtin_file_copy(VMContext* ctx, RValue* args, int32_t argCount)
+ 
+ // ===[ File Find Functions ]===
+ 
+-// Case-sensitive `*` / `?` wildcard match:
++// `*` / `?` wildcard match, ignoring case like Windows does:
+ // "*" matches any run of characters (including empty), "?" matches exactly one character.
+ static bool matchWildcard(const char* pattern, const char* name) {
+     const char* star = nullptr; // position in pattern just after the last '*' seen
+     const char* starMatch = nullptr; // position in name where that '*' started matching
+     while (*name != '\0') {
+-        if (*pattern == '?' || *pattern == *name) {
++        if (*pattern == '?' || (*pattern != '*' && tolower((unsigned char) *pattern) == tolower((unsigned char) *name))) {
+             pattern++;
+             name++;
+         } else if (*pattern == '*') {
+@@ -13547,9 +13552,16 @@ static RValue builtin_surface_get_texture(VMContext* ctx, RValue* args, MAYBE_UN
+ 
+ // Sprite functions
+ static RValue builtin_sprite_add(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+-    logStubbedFunction(ctx, "sprite_add");
+-    // Return 1, so that a sprite_exists check passes
+-    return RValue_makeInt32(1);
++    // sprite_add(fname, imgnumb, removeback, smooth, xorig, yorig)
++    Renderer* renderer = ctx->runner->renderer;
++    if (renderer == nullptr || renderer->vtable->addSprite == nullptr) {
++        logStubbedFunction(ctx, "sprite_add");
++        // Return 1, so that a sprite_exists check passes
++        return RValue_makeInt32(1);
++    }
++    REQUIRE_ARGC_AT_LEAST("sprite_add", 6, RValue_makeReal(-1.0));
++    if (args[0].type != RVALUE_STRING) return RValue_makeReal(-1.0);
++    return RValue_makeReal((GMLReal) renderer->vtable->addSprite(renderer, args[0].string, RValue_toInt32(args[1]), RValue_toBool(args[2]), RValue_toInt32(args[4]), RValue_toInt32(args[5])));
+ }
+ 
+ static RValue builtin_sprite_exists(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+@@ -13968,11 +13980,24 @@ static int32_t resolveGuiHeight(Runner* runner) {
+     return 240;
+ }
+ 
++// BS_DISPLAY=WxH overrides the reported monitor size (default: the application surface size).
++static int32_t displaySizeOverride(int axis) {
++    static int32_t size[2] = {-1, -1};
++    if (size[0] < 0) {
++        size[0] = size[1] = 0;
++        const char* text = getenv("BS_DISPLAY");
++        if (text != nullptr) sscanf(text, "%d%*c%d", &size[0], &size[1]);
++    }
++    return size[axis];
++}
++
+ static RValue builtin_display_get_width(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
++    if (displaySizeOverride(0) > 0) return RValue_makeReal(displaySizeOverride(0));
+     return RValue_makeReal(ctx->runner->applicationWidth);
+ }
+ 
+ static RValue builtin_display_get_height(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
++    if (displaySizeOverride(1) > 0) return RValue_makeReal(displaySizeOverride(1));
+     return RValue_makeReal(ctx->runner->applicationHeight);
+ }
+ 
+@@ -19389,6 +19414,8 @@ static RValue builtin_string_hash_to_newline(MAYBE_UNUSED VMContext* ctx, RValue
+ 
+     PreprocessedText result = TextUtils_preprocessGmlText(original.string);
+     if (!result.owning) {
++        // A borrowed string (a local variable's, for example) can be freed before the caller uses the result.
++        if (!original.ownsReference) return RValue_makeIndependent(original);
+         // No # found, steal the reference to avoid copying the string
+         args[0].ownsReference = false;
+         return original;
+@@ -24547,6 +24574,165 @@ static RValue builtin_physics_raycast(VMContext* ctx, RValue* args, int32_t coun
+ 
+ // ===[ REGISTRATION ]===
+ 
++
++// ===[ WORLD OF HORROR ADDITIONS ]===
++
++static RValue builtin_buffer_peek(VMContext* ctx, RValue* args, int32_t argCount) {
++    REQUIRE_ARGC_AT_LEAST("buffer_peek", 3, RValue_makeUndefined());
++    GmlBuffer* buf = gmlBufferGet(ctx->runner, RValue_toInt32(args[0]));
++    if (buf == nullptr) return RValue_makeUndefined();
++    int32_t offset = RValue_toInt32(args[1]);
++    if (0 > offset || offset >= buf->size) return RValue_makeReal(0.0);
++    int32_t savedPosition = buf->position;
++    buf->position = offset;
++    RValue readArgs[2];
++    readArgs[0] = args[0];
++    readArgs[1] = args[2];
++    RValue result = builtin_buffer_read(ctx, readArgs, 2);
++    buf->position = savedPosition;
++    return result;
++}
++
++static RValue builtin_ds_grid_set_region(VMContext* ctx, RValue* args, int32_t argCount) {
++    REQUIRE_ARGC_AT_LEAST("ds_grid_set_region", 6, RValue_makeUndefined());
++    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
++    if (grid == nullptr) return RValue_makeUndefined();
++    int32_t xa = RValue_toInt32(args[1]), ya = RValue_toInt32(args[2]);
++    int32_t xb = RValue_toInt32(args[3]), yb = RValue_toInt32(args[4]);
++    int32_t x1 = xa < xb ? xa : xb, x2 = xa < xb ? xb : xa;
++    int32_t y1 = ya < yb ? ya : yb, y2 = ya < yb ? yb : ya;
++    if (0 > x1) x1 = 0;
++    if (0 > y1) y1 = 0;
++    if (x2 >= grid->width) x2 = grid->width - 1;
++    if (y2 >= grid->height) y2 = grid->height - 1;
++    for (int32_t y = y1; y2 >= y; y++) {
++        for (int32_t x = x1; x2 >= x; x++) {
++            RValue* slot = &grid->items[x + (y * grid->width)];
++            RValue newValue = RValue_makeIndependent(args[5]);
++            RValue_free(slot);
++            *slot = newValue;
++        }
++    }
++    return RValue_makeUndefined();
++}
++
++static RValue builtin_point_in_triangle(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
++    REQUIRE_ARGC_AT_LEAST("point_in_triangle", 8, RValue_makeBool(false));
++    GMLReal v[8];
++    repeat(8, i) v[i] = RValue_toReal(args[i]);
++    GMLReal a = (v[4]-v[2])*(v[1]-v[3]) - (v[5]-v[3])*(v[0]-v[2]);
++    GMLReal b = (v[6]-v[4])*(v[1]-v[5]) - (v[7]-v[5])*(v[0]-v[4]);
++    GMLReal c = (v[2]-v[6])*(v[1]-v[7]) - (v[3]-v[7])*(v[0]-v[6]);
++    return RValue_makeBool((a >= 0 && b >= 0 && c >= 0) || (a <= 0 && b <= 0 && c <= 0));
++}
++
++static RValue builtin_io_clear(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
++    Runner* runner = ctx->runner;
++    repeat(GML_KEY_COUNT, i) {
++        runner->keyboard->keyDown[i] = false;
++        runner->keyboard->keyPressed[i] = false;
++        runner->keyboard->keyReleased[i] = false;
++    }
++    repeat(GML_MOUSE_BUTTON_COUNT, i) {
++        runner->mouse->buttonDown[i] = false;
++        runner->mouse->buttonPressed[i] = false;
++        runner->mouse->buttonReleased[i] = false;
++    }
++    return RValue_makeUndefined();
++}
++
++// The sampler index is ignored: filtering is global in our renderers.
++static RValue builtin_gpu_set_texfilter_ext(VMContext* ctx, RValue* args, int32_t argCount) {
++    REQUIRE_ARGC_AT_LEAST("gpu_set_texfilter_ext", 2, RValue_makeUndefined());
++    // The renderer has one filter for everything; only stage 0 is what sprites are drawn with.
++    if (RValue_toInt32(args[0]) != 0) return RValue_makeUndefined();
++    ctx->runner->renderer->vtable->gpuSetTexFilter(ctx->runner->renderer, RValue_toBool(args[1]));
++    return RValue_makeUndefined();
++}
++
++// Not encrypted or machine-bound like the original; same map contents.
++static RValue builtin_ds_map_secure_save(VMContext* ctx, RValue* args, int32_t argCount) {
++    REQUIRE_ARGC_AT_LEAST("ds_map_secure_save", 2, RValue_makeUndefined());
++    RValue data = builtin_ds_map_write(ctx, args, 1);
++    char* filename = RValue_toString(args[1], ctx->runner->dataWin);
++    char* text = RValue_toString(data, ctx->runner->dataWin);
++    FileSystem* fs = ctx->runner->fileSystem;
++    fs->vtable->writeFileText(fs, filename, text);
++    free(text);
++    free(filename);
++    RValue_free(&data);
++    return RValue_makeUndefined();
++}
++
++static RValue builtin_ds_map_secure_load(VMContext* ctx, RValue* args, int32_t argCount) {
++    REQUIRE_ARGC_AT_LEAST("ds_map_secure_load", 1, RValue_makeReal(-1.0));
++    FileSystem* fs = ctx->runner->fileSystem;
++    char* filename = RValue_toString(args[0], ctx->runner->dataWin);
++    char* text = fs->vtable->fileExists(fs, filename) ? fs->vtable->readFileText(fs, filename) : nullptr;
++    free(filename);
++    if (text == nullptr) return RValue_makeReal(-1.0);
++    RValue map = builtin_ds_map_create(ctx, nullptr, 0);
++    RValue readArgs[2];
++    readArgs[0] = map;
++    readArgs[1] = RValue_makeOwnedString(text);
++    RValue ok = builtin_ds_map_read(ctx, readArgs, 2);
++    RValue_free(&readArgs[1]);
++    RValue_free(&ok);
++    return map;
++}
++
++static RValue builtin_show_message(VMContext* ctx, RValue* args, int32_t argCount) {
++    if (argCount > 0) {
++        char* text = RValue_toString(args[0], ctx->runner->dataWin);
++        logWarn("show_message: %s\n", text);
++        free(text);
++    }
++    return RValue_makeUndefined();
++}
++
++STUB_RETURN_UNDEFINED(buffer_async_group_option)
++STUB_RETURN_UNDEFINED(screen_save_part)
++STUB_RETURN_UNDEFINED(show_debug_overlay)
++static RValue builtin_window_mouse_set(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
++    REQUIRE_ARGC_AT_LEAST("window_mouse_set", 2, RValue_makeUndefined());
++    Loop_setMousePos(RValue_toReal(args[0]), RValue_toReal(args[1]));
++    return RValue_makeUndefined();
++}
++static RValue builtin_window_mouse_get_x(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
++    double x, y;
++    Loop_getMousePos(&x, &y);
++    return RValue_makeReal((GMLReal) floor(x));
++}
++static RValue builtin_window_mouse_get_y(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
++    double x, y;
++    Loop_getMousePos(&x, &y);
++    return RValue_makeReal((GMLReal) floor(y));
++}
++STUB_RETURN_FALSE(clipboard_has_text)
++STUB_RETURN_VALUE(steam_ugc_create_item, -1.0)
++STUB_RETURN_ZERO(steam_get_app_id)
++STUB_RETURN_ZERO(steam_ugc_start_item_update)
++STUB_RETURN_ZERO(steam_ugc_set_item_title)
++STUB_RETURN_ZERO(steam_ugc_set_item_description)
++STUB_RETURN_ZERO(steam_ugc_set_item_visibility)
++STUB_RETURN_ZERO(steam_ugc_set_item_tags)
++STUB_RETURN_ZERO(steam_ugc_set_item_preview)
++STUB_RETURN_ZERO(steam_ugc_set_item_content)
++STUB_RETURN_ZERO(switch_save_data_commit)
++STUB_RETURN_ZERO(switch_accounts_open_preselected_user)
++STUB_RETURN_ZERO(switch_save_data_mount)
++STUB_RETURN_ZERO(xboxlive_get_user_count)
++STUB_RETURN_ZERO(xboxlive_get_user)
++STUB_RETURN_ZERO(xboxlive_set_rich_presence)
++STUB_RETURN_ZERO(xboxlive_user_is_signed_in)
++STUB_RETURN_ZERO(xboxlive_user_is_signing_in)
++STUB_RETURN_ZERO(xboxlive_show_account_picker)
++STUB_RETURN_ZERO(xboxlive_gamertag_for_user)
++STUB_RETURN_ZERO(xboxlive_set_savedata_user)
++static RValue builtin_clipboard_get_text(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
++    return RValue_makeOwnedString(safeStrdup(""));
++}
++
+ void VMBuiltins_registerAll(VMContext* ctx) {
+     requireMessage(!ctx->registeredBuiltinFunctions, "Attempting to register all VMBuiltins, but it was already registered!");
+     ctx->registeredBuiltinFunctions = true;
+@@ -24833,6 +25019,42 @@ void VMBuiltins_registerAll(VMContext* ctx) {
+     VM_registerBuiltin(ctx, "dot_product_normalised", builtin_dot_product_normalised);
+     VM_registerBuiltin(ctx, "point_distance", builtin_point_distance);
+     VM_registerBuiltin(ctx, "point_distance_3d", builtin_point_distance_3d);
++    VM_registerBuiltin(ctx, "buffer_peek", builtin_buffer_peek);
++    VM_registerBuiltin(ctx, "ds_grid_set_region", builtin_ds_grid_set_region);
++    VM_registerBuiltin(ctx, "point_in_triangle", builtin_point_in_triangle);
++    VM_registerBuiltin(ctx, "io_clear", builtin_io_clear);
++    VM_registerBuiltin(ctx, "gpu_set_texfilter_ext", builtin_gpu_set_texfilter_ext);
++    VM_registerBuiltin(ctx, "ds_map_secure_save", builtin_ds_map_secure_save);
++    VM_registerBuiltin(ctx, "ds_map_secure_load", builtin_ds_map_secure_load);
++    VM_registerBuiltin(ctx, "show_message", builtin_show_message);
++    VM_registerBuiltin(ctx, "buffer_async_group_option", builtin_buffer_async_group_option);
++    VM_registerBuiltin(ctx, "screen_save_part", builtin_screen_save_part);
++    VM_registerBuiltin(ctx, "show_debug_overlay", builtin_show_debug_overlay);
++    VM_registerBuiltin(ctx, "window_mouse_set", builtin_window_mouse_set);
++    VM_registerBuiltin(ctx, "window_mouse_get_x", builtin_window_mouse_get_x);
++    VM_registerBuiltin(ctx, "window_mouse_get_y", builtin_window_mouse_get_y);
++    VM_registerBuiltin(ctx, "clipboard_has_text", builtin_clipboard_has_text);
++    VM_registerBuiltin(ctx, "steam_ugc_create_item", builtin_steam_ugc_create_item);
++    VM_registerBuiltin(ctx, "steam_get_app_id", builtin_steam_get_app_id);
++    VM_registerBuiltin(ctx, "steam_ugc_start_item_update", builtin_steam_ugc_start_item_update);
++    VM_registerBuiltin(ctx, "steam_ugc_set_item_title", builtin_steam_ugc_set_item_title);
++    VM_registerBuiltin(ctx, "steam_ugc_set_item_description", builtin_steam_ugc_set_item_description);
++    VM_registerBuiltin(ctx, "steam_ugc_set_item_visibility", builtin_steam_ugc_set_item_visibility);
++    VM_registerBuiltin(ctx, "steam_ugc_set_item_tags", builtin_steam_ugc_set_item_tags);
++    VM_registerBuiltin(ctx, "steam_ugc_set_item_preview", builtin_steam_ugc_set_item_preview);
++    VM_registerBuiltin(ctx, "steam_ugc_set_item_content", builtin_steam_ugc_set_item_content);
++    VM_registerBuiltin(ctx, "switch_save_data_commit", builtin_switch_save_data_commit);
++    VM_registerBuiltin(ctx, "switch_accounts_open_preselected_user", builtin_switch_accounts_open_preselected_user);
++    VM_registerBuiltin(ctx, "switch_save_data_mount", builtin_switch_save_data_mount);
++    VM_registerBuiltin(ctx, "xboxlive_get_user_count", builtin_xboxlive_get_user_count);
++    VM_registerBuiltin(ctx, "xboxlive_get_user", builtin_xboxlive_get_user);
++    VM_registerBuiltin(ctx, "xboxlive_set_rich_presence", builtin_xboxlive_set_rich_presence);
++    VM_registerBuiltin(ctx, "xboxlive_user_is_signed_in", builtin_xboxlive_user_is_signed_in);
++    VM_registerBuiltin(ctx, "xboxlive_user_is_signing_in", builtin_xboxlive_user_is_signing_in);
++    VM_registerBuiltin(ctx, "xboxlive_show_account_picker", builtin_xboxlive_show_account_picker);
++    VM_registerBuiltin(ctx, "xboxlive_gamertag_for_user", builtin_xboxlive_gamertag_for_user);
++    VM_registerBuiltin(ctx, "xboxlive_set_savedata_user", builtin_xboxlive_set_savedata_user);
++    VM_registerBuiltin(ctx, "clipboard_get_text", builtin_clipboard_get_text);
+     VM_registerBuiltin(ctx, "point_in_rectangle", builtin_point_in_rectangle);
+     VM_registerBuiltin(ctx, "point_in_circle", builtin_point_in_circle);
+     VM_registerBuiltin(ctx, "point_direction", builtin_point_direction);
