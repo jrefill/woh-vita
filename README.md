@@ -39,6 +39,13 @@ Tips are appreciated.
 
 ## Tips
 
+<div align="center">
+  <a href="https://buymeacoffee.com/jrefill">
+    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="48">
+  </a>
+</div>
+<div><p></p></div>
+
 | Coin | Address |
 |---|---|
 | Soylana (SOL) | `146DASjG8fNzrCv6f7tXJXppML5Wfu6GDfZGH8e4RJbb` |
